@@ -1,0 +1,85 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux tests and bundle compilation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v5
+      - name: Install toolchain and ARM64 sysroot
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            clang gpgv ubuntu-keyring gcc-aarch64-linux-gnu \
+            libc6-arm64-cross libgcc-s1-arm64-cross libstdc++6-arm64-cross g++-aarch64-linux-gnu
+      - name: Run unit tests
+        run: uv run --extra headers python -m unittest discover -s tests -p 'test_*.py' -v
+      - name: Smoke test Ubuntu Noble ARM64 package acquisition
+        run: |
+          uv run python - <<'PY'
+          import tempfile
+          from aot.ubuntu import UbuntuDependencies
+          with tempfile.TemporaryDirectory() as cache:
+              provider = UbuntuDependencies(cache)
+              lib = provider.find('libz.so.1', 183)
+              assert lib.is_file(), f'missing extracted library: {lib}'
+              report = provider.report()
+              assert len(report) == 1 and report[0]['soname'] == 'libz.so.1', report
+              print('Acquired:', report[0]['package'], report[0]['version'])
+          PY
+      - name: Prepare glibc bundle for macOS link test
+        run: |
+          uv run python compile_bundle.py /usr/aarch64-linux-gnu/lib/libc.so.6 build/glibc-prepared \
+            -L /usr/aarch64-linux-gnu/lib --experimental
+      - uses: actions/upload-artifact@v4
+        with:
+          name: glibc-prepared
+          path: build/glibc-prepared
+          retention-days: 1
+
+  macos:
+    name: macOS tests, link, and codesign
+    needs: linux
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: glibc-prepared
+          path: build/glibc-prepared
+      - name: Run unit tests
+        run: uv run --extra headers python -m unittest discover -s tests -p 'test_*.py' -v
+      - name: Link and sign prepared glibc dylib
+        run: |
+          uv run python link_bundle.py build/glibc-prepared build/glibc.dylib
+          uv run python sign_bundle.py build/glibc.dylib
+      - name: Verify linked dylib exports and dependencies
+        run: |
+          uv run python - <<'PY'
+          from pathlib import Path
+          import struct
+          from aot.macho import exports, load_commands
+          data = Path('build/glibc.dylib').read_bytes()
+          _, _, _, names = exports(data)
+          assert '_malloc' in names and '_gnu_get_libc_version' in names, len(names)
+          assert not any(name.startswith('_g_') for name in names)
+          deps = []
+          for cmd, offset, _ in load_commands(data):
+              if cmd == 12:
+                  start = offset + struct.unpack_from('<I', data, offset + 8)[0]
+                  deps.append(data[start:data.index(0, start)].decode())
+          assert deps == ['/usr/lib/libSystem.B.dylib'], deps
+          print(f'Verified build/glibc.dylib: {len(names)} exports, deps={deps}')
+          PY
