@@ -11,12 +11,15 @@ from aot.macho import file_hash
 
 
 class UbuntuDependencies:
+    USER_AGENT = 'machso/0.1 (+https://github.com/kevmo314/machso)'
+
     def __init__(self, cache, keyring='/usr/share/keyrings/ubuntu-archive-keyring.gpg',
-                 mirror='https://ports.ubuntu.com/ubuntu-ports/'):
+                 mirror='https://ports.ubuntu.com/ubuntu-ports/', user_agent=USER_AGENT):
         # The current libc lowering profile targets Noble's glibc 2.39.
         self.cache = Path(cache).resolve()
         self.keyring = Path(keyring)
         self.mirror = mirror.rstrip('/')+'/'
+        self.user_agent = user_agent
         self.hashes = None
         self.records = {}
 
@@ -30,7 +33,9 @@ class UbuntuDependencies:
             with tempfile.NamedTemporaryFile(dir=output.parent, delete=False) as target:
                 temporary = Path(target.name)
                 try:
-                    with urllib.request.urlopen(self.mirror+relative, timeout=60) as response:
+                    request = urllib.request.Request(self.mirror+relative,
+                                                     headers={'User-Agent': self.user_agent})
+                    with urllib.request.urlopen(request, timeout=60) as response:
                         for chunk in iter(lambda: response.read(1024*1024), b''):
                             target.write(chunk)
                     target.flush()

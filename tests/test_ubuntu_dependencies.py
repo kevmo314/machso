@@ -1,10 +1,12 @@
 import gzip
 import hashlib
+import http.server
 import lzma
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import threading
 import unittest
 
 from aot.graph import Graph
@@ -12,6 +14,36 @@ from aot.ubuntu import UbuntuDependencies
 
 
 class UbuntuMetadataTests(unittest.TestCase):
+    def test_http_download_sends_explicit_user_agent(self):
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append(self.headers.get('User-Agent'))
+                payload = b'ubuntu-archive-payload'
+                self.send_response(200)
+                self.send_header('Content-Length', str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, format, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as temporary:
+                provider = UbuntuDependencies(temporary, mirror=f'http://127.0.0.1:{server.server_port}/')
+                payload = provider.download('pool/main/p/pkg/pkg.deb')
+                self.assertEqual(payload.read_bytes(), b'ubuntu-archive-payload')
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+        self.assertEqual(seen, [UbuntuDependencies.USER_AGENT])
+        self.assertFalse(seen[0].startswith('Python-urllib/'))
+
     def test_corrupt_cached_download_is_rejected(self):
         with tempfile.TemporaryDirectory() as temporary:
             provider = UbuntuDependencies(temporary)
