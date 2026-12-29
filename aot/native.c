@@ -106,22 +106,29 @@ static int aot_linux_errno(int error) {
         E(E2BIG,7) E(ENOEXEC,8) E(EBADF,9) E(ECHILD,10) E(EAGAIN,11)
         E(ENOMEM,12) E(EACCES,13) E(EFAULT,14) E(EBUSY,16) E(EEXIST,17)
         E(EXDEV,18) E(ENODEV,19) E(ENOTDIR,20) E(EISDIR,21) E(EINVAL,22)
-        E(ENFILE,23) E(EMFILE,24) E(ENOTTY,25) E(EFBIG,27) E(ENOSPC,28)
+        E(ENFILE,23) E(EMFILE,24) E(ENOTTY,25) E(ETXTBSY,26) E(EFBIG,27) E(ENOSPC,28)
         E(ESPIPE,29) E(EROFS,30) E(EMLINK,31) E(EPIPE,32) E(EDOM,33)
         E(ERANGE,34) E(EDEADLK,35) E(ENAMETOOLONG,36) E(ENOLCK,37)
         E(ENOSYS,38) E(ENOTEMPTY,39) E(ELOOP,40) E(EOVERFLOW,75)
         E(ENOTSOCK,88) E(EDESTADDRREQ,89) E(EMSGSIZE,90) E(EPROTOTYPE,91)
         E(ENOPROTOOPT,92) E(EPROTONOSUPPORT,93) E(EOPNOTSUPP,95)
+#if defined(ENOTSUP) && ENOTSUP != EOPNOTSUPP
+        E(ENOTSUP,95)
+#endif
         E(EAFNOSUPPORT,97) E(EADDRINUSE,98) E(EADDRNOTAVAIL,99)
         E(ENETDOWN,100) E(ENETUNREACH,101) E(ECONNABORTED,103)
         E(ECONNRESET,104) E(ENOBUFS,105) E(EISCONN,106) E(ENOTCONN,107)
         E(ETIMEDOUT,110) E(ECONNREFUSED,111) E(EHOSTUNREACH,113)
-        E(EALREADY,114) E(EINPROGRESS,115) E(ECANCELED,125)
+        E(EALREADY,114) E(EINPROGRESS,115) E(EDQUOT,122) E(ECANCELED,125)
 #undef E
         default: return 38;
     }
 }
 static long aot_result(long result) { return result == -1 ? -aot_linux_errno(errno) : result; }
+static int aot_dirfd(long dir) {
+    /* Linux passes dirfd as a 32-bit int; raw wrappers may zero-extend -100 to 0xffffff9c. */
+    return (int)dir == -100 ? AT_FDCWD : (int)dir;
+}
 static int aot_open_flags(int flags) {
     /* Linux AArch64 fcntl bit values (asm-generic/fcntl.h + arch/arm64). */
     const int supported = 3|0100|0200|0400|01000|02000|04000|040000|0100000|0400000|02000000;
@@ -142,13 +149,19 @@ static int aot_open_flags(int flags) {
 static long aot_openat(long dir, long path, long flags, long mode) {
     int native = aot_open_flags((int)flags);
     if (native < 0) return -22;
-    return aot_result(openat(dir == -100 ? AT_FDCWD : (int)dir, (const char *)path, native, (unsigned)mode));
+    return aot_result(openat(aot_dirfd(dir), (const char *)path, native, (unsigned)mode));
 }
 static long aot_getcwd(long buffer, long size) {
     if (!buffer) return -14;
-    if (size <= 0) return -22;
+    if (size == 0) return -34;
+    if (size < 0) return -22;
     if (!getcwd((char *)buffer, (size_t)size)) return -aot_linux_errno(errno);
     return (long)(strlen((const char *)buffer) + 1);
+}
+static long aot_readlinkat(long dir, long path, long buffer, long size) {
+    if (!path || !buffer) return -14;
+    if ((int)size <= 0) return -22;
+    return aot_result(readlinkat(aot_dirfd(dir), (const char *)path, (char *)buffer, (size_t)(int)size));
 }
 static long aot_dup3(long oldfd, long newfd, long flags) {
     if (oldfd == newfd || (flags & ~02000000L)) return -22;
@@ -181,7 +194,7 @@ static long aot_fcntl(long fd, long cmd, long arg) {
             return aot_result(fcntl((int)fd, F_SETFL, next));
         }
         case 1030: return aot_result(fcntl((int)fd, F_DUPFD_CLOEXEC, (int)arg));
-        default: return -38;
+        default: return -22;
     }
 }
 static long aot_pipe2(long fds_ptr, long flags) {
@@ -267,14 +280,17 @@ static long aot_fstat(long fd, long out) {
 }
 static long aot_newfstatat(long dir, long path, long out, long flags) {
     if (!path || !out) return -14;
-    if (flags & ~(0x100L | 0x1000L)) return -22;
+    /* Accept AT_SYMLINK_NOFOLLOW (0x100), AT_NO_AUTOMOUNT (0x800, no-op), AT_EMPTY_PATH (0x1000). */
+    if (flags & ~(0x100L | 0x800L | 0x1000L)) return -22;
     struct stat st;
     int rc;
+    int native_dir = aot_dirfd(dir);
     if ((flags & 0x1000L) && *(const char *)path == '\0') {
-        rc = fstat((int)dir, &st);
+        if ((int)dir == -100) rc = fstatat(AT_FDCWD, ".", &st, 0);
+        else rc = fstat(native_dir, &st);
     } else {
         int native_flags = (flags & 0x100L) ? AT_SYMLINK_NOFOLLOW : 0;
-        rc = fstatat(dir == -100 ? AT_FDCWD : (int)dir, (const char *)path, &st, native_flags);
+        rc = fstatat(native_dir, (const char *)path, &st, native_flags);
     }
     if (rc == -1) return -aot_linux_errno(errno);
     aot_fill_linux_stat((struct linux_stat *)out, &st);
@@ -286,19 +302,31 @@ static long aot_faccessat(long dir, long path, long mode, long flags) {
     int native_flags = 0;
     if (flags & 0x100L) native_flags |= AT_SYMLINK_NOFOLLOW;
     if (flags & 0x200L) native_flags |= AT_EACCESS;
-    return aot_result(faccessat(dir == -100 ? AT_FDCWD : (int)dir, (const char *)path, (int)mode, native_flags));
+    return aot_result(faccessat(aot_dirfd(dir), (const char *)path, (int)mode, native_flags));
 }
 static long aot_unlinkat(long dir, long path, long flags) {
     if (!path) return -14;
     if (flags & ~0x200L) return -22;
-    return aot_result(unlinkat(dir == -100 ? AT_FDCWD : (int)dir, (const char *)path,
-                               (flags & 0x200L) ? AT_REMOVEDIR : 0));
+    int native_dir = aot_dirfd(dir);
+    int rc = unlinkat(native_dir, (const char *)path, (flags & 0x200L) ? AT_REMOVEDIR : 0);
+    if (rc == -1) {
+        int err = errno;
+        /* Darwin returns EPERM when unlinking a directory without AT_REMOVEDIR;
+         * Linux returns EISDIR, which glibc's remove() relies on to fall back to rmdir. */
+        if (err == EPERM && !(flags & 0x200L)) {
+            struct stat st;
+            if (fstatat(native_dir, (const char *)path, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISDIR(st.st_mode))
+                return -21;
+        }
+        return -aot_linux_errno(err);
+    }
+    return 0;
 }
 static long aot_renameat2(long olddir, long oldpath, long newdir, long newpath, long flags) {
     if (!oldpath || !newpath) return -14;
     if (flags) return -38;
-    return aot_result(renameat(olddir == -100 ? AT_FDCWD : (int)olddir, (const char *)oldpath,
-                               newdir == -100 ? AT_FDCWD : (int)newdir, (const char *)newpath));
+    return aot_result(renameat(aot_dirfd(olddir), (const char *)oldpath,
+                               aot_dirfd(newdir), (const char *)newpath));
 }
 static void aot_copy_cstr(char *dst, size_t capacity, const char *src) {
     size_t len = strnlen(src, capacity - 1);
@@ -313,11 +341,16 @@ static long aot_uname(long out) {
         char sysname[65], nodename[65], release[65], version[65], machine[65], domainname[65];
     } *dst = (void *)out;
     memset(dst, 0, sizeof(*dst));
-    aot_copy_cstr(dst->sysname, sizeof(dst->sysname), host.sysname);
+    /* Report Linux-compatible kernel/machine strings so Linux version checks work. */
+    aot_copy_cstr(dst->sysname, sizeof(dst->sysname), "Linux");
     aot_copy_cstr(dst->nodename, sizeof(dst->nodename), host.nodename);
-    aot_copy_cstr(dst->release, sizeof(dst->release), host.release);
-    aot_copy_cstr(dst->version, sizeof(dst->version), host.version);
-    aot_copy_cstr(dst->machine, sizeof(dst->machine), host.machine);
+    aot_copy_cstr(dst->release, sizeof(dst->release), "6.1.0");
+    aot_copy_cstr(dst->version, sizeof(dst->version), "#1 SMP");
+#ifdef __x86_64__
+    aot_copy_cstr(dst->machine, sizeof(dst->machine), "x86_64");
+#else
+    aot_copy_cstr(dst->machine, sizeof(dst->machine), "aarch64");
+#endif
     return 0;
 }
 static long aot_mmap(long address, long size, long protection, long flags, long fd, long offset) {
@@ -445,6 +478,24 @@ static long aot_prlimit(long pid, long resource, long newer, long older) {
 long aot_unresolved_syscall(void) { return -38; }
 
 /* AOT_FUTEX_CODE */
+
+static pthread_key_t aot_clear_tid_key;
+static pthread_once_t aot_clear_tid_once = PTHREAD_ONCE_INIT;
+static int aot_clear_tid_ready;
+static void aot_clear_tid_dtor(void *value) {
+    if (!value) return;
+    uint32_t *tidptr = value;
+    __atomic_store_n(tidptr, 0, __ATOMIC_RELEASE);
+    aot_futex((long)tidptr, 1 | 0x80, 1, 0, 0, 0);
+}
+static void aot_clear_tid_init(void) {
+    aot_clear_tid_ready = pthread_key_create(&aot_clear_tid_key, aot_clear_tid_dtor) == 0;
+}
+static long aot_set_tid_address(long tidptr) {
+    pthread_once(&aot_clear_tid_once, aot_clear_tid_init);
+    if (aot_clear_tid_ready) pthread_setspecific(aot_clear_tid_key, (void *)tidptr);
+    return *(uint32_t *)((unsigned char *)aot_thread_pointer() - AOT_TID_OFFSET);
+}
 
 /* Native callers put arm64 varargs on the stack. The original glibc va_arg
  * implementation can consume those scalar slots through its overflow area. */

@@ -101,6 +101,7 @@ class UbuntuDependencies:
         return next(iter(candidates))
 
     def package_record(self, package):
+        keep = ('Package', 'Version', 'Architecture', 'Filename', 'SHA256')
         for component in ('main', 'universe', 'restricted', 'multiverse'):
             records = self._packages_by_component.get(component)
             if records is None:
@@ -115,7 +116,8 @@ class UbuntuDependencies:
                             record = {}
                         elif not line[0].isspace() and ':' in line:
                             key, value = line.split(':', 1)
-                            record[key] = value.strip()
+                            if key in keep:
+                                record[key] = value.strip()
                     if 'Package' in record:
                         records.setdefault(record['Package'], record)
                 self._packages_by_component[component] = records

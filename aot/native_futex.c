@@ -125,7 +125,21 @@ static long aot_futex(long pointer, long operation, long value, long timeout, lo
             remaining.tv_sec = deadline.tv_sec - now.tv_sec;
             remaining.tv_nsec = deadline.tv_nsec - now.tv_nsec;
             if (remaining.tv_nsec < 0) { --remaining.tv_sec; remaining.tv_nsec += 1000000000; }
+            /* Cap each relative sleep to 1 day so Darwin psynch's tv_sec*1e9
+             * multiplication cannot wrap uint64_t on very large timeouts. */
+            if (remaining.tv_sec > 86400) {
+                remaining.tv_sec = 86400;
+                remaining.tv_nsec = 0;
+            }
             error = pthread_cond_timedwait_relative_np(&waiter.condition, &bucket->lock, &remaining);
+            if (error == ETIMEDOUT) {
+                clock_gettime(clock, &now);
+                if (now.tv_sec < deadline.tv_sec ||
+                    (now.tv_sec == deadline.tv_sec && now.tv_nsec < deadline.tv_nsec)) {
+                    error = 0;
+                    continue;
+                }
+            }
         }
         if (error) break;
     }

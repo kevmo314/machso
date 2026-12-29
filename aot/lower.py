@@ -7,11 +7,11 @@ OPERATIONS = {
     23: 'aot_result(dup((int)a))',
     24: 'aot_dup3(a,b,c)',
     25: 'aot_fcntl(a,b,c)',
-    34: 'aot_result(mkdirat(a==-100 ? AT_FDCWD : (int)a,(const char *)b,(mode_t)c))',
+    34: 'aot_result(mkdirat(aot_dirfd(a),(const char *)b,(mode_t)c))',
     35: 'aot_unlinkat(a,b,c)',
     38: 'aot_renameat2(a,b,c,d,0)',
     46: 'aot_result(ftruncate((int)a,b))',
-    48: 'aot_faccessat(a,b,c,d)',
+    48: 'aot_faccessat(a,b,c,0)',
     49: 'aot_result(chdir((const char *)a))',
     50: 'aot_result(fchdir((int)a))',
     56: 'aot_openat(a,b,c,d)',
@@ -24,7 +24,7 @@ OPERATIONS = {
     66: 'aot_result(writev((int)a,(const struct iovec *)b,(int)c))',
     67: 'aot_result(pread((int)a,(void *)b,(size_t)c,d))',
     68: 'aot_result(pwrite((int)a,(const void *)b,(size_t)c,d))',
-    78: 'aot_result(readlinkat(a==-100 ? AT_FDCWD : (int)a,(const char *)b,(char *)c,(size_t)d))',
+    78: 'aot_readlinkat(a,b,c,d)',
     79: 'aot_newfstatat(a,b,c,d)',
     80: 'aot_fstat(a,b)',
     81: '(sync(),0)',
@@ -32,7 +32,7 @@ OPERATIONS = {
     83: 'aot_result(fsync((int)a))',
     93: '(_exit((int)a),0)',
     94: '(_exit((int)a),0)',
-    96: '*(uint32_t *)((unsigned char *)aot_thread_pointer()-AOT_TID_OFFSET)',
+    96: 'aot_set_tid_address(a)',
     98: 'aot_futex(a,b,c,d,e,f)',
     101: 'aot_nanosleep(a,b)',
     113: 'aot_clock_gettime(a,b)',
@@ -52,13 +52,14 @@ OPERATIONS = {
     261: 'aot_prlimit(a,b,c,d)',
     276: 'aot_renameat2(a,b,c,d,e)',
     278: '(c & ~3L) ? -22 : (arc4random_buf((void *)a,(size_t)b),b)',
+    439: 'aot_faccessat(a,b,c,d)',
 }
 
-ARITIES = {17:2,23:1,24:3,25:3,34:3,35:3,38:4,46:2,48:4,49:1,50:1,56:4,57:1,59:2,
+ARITIES = {17:2,23:1,24:3,25:3,34:3,35:3,38:4,46:2,48:3,49:1,50:1,56:4,57:1,59:2,
            62:3,63:3,64:3,65:3,66:3,67:4,68:4,78:4,79:4,80:2,81:0,82:1,83:1,93:1,
            94:1,96:1,98:6,101:2,113:2,114:2,115:4,124:0,160:1,166:1,169:2,172:0,
            173:0,174:0,175:0,176:0,177:0,178:0,214:1,215:2,222:6,226:3,261:4,
-           276:5,278:3}
+           276:5,278:3,439:4}
 
 
 PROVIDED_LOADER_IMPORTS = {

@@ -54,7 +54,7 @@ def scan(elf):
                 imm = word & 0x3ffffff
                 targets.add(pc + ((imm ^ 0x2000000) - 0x2000000) * 4)
                 continue
-            if (word & 0xff000010) == 0x54000000:  # B.cond
+            if (word & 0xff000000) == 0x54000000:  # B.cond / BC.cond
                 imm = (word >> 5) & 0x7ffff
                 targets.add(pc + ((imm ^ 0x40000) - 0x40000) * 4)
                 continue
@@ -85,7 +85,7 @@ def scan(elf):
 
     def is_control_flow(word):
         return ((word & 0x7c000000) == 0x14000000 or
-                (word & 0xff000010) == 0x54000000 or
+                (word & 0xff000000) == 0x54000000 or
                 (word & 0x7e000000) in (0x34000000, 0x36000000) or
                 (word & 0xfe000000) == 0xd6000000 or
                 (word & 0xffffff3f) == 0xd503241f)
@@ -94,24 +94,30 @@ def scan(elf):
     for pc, reg in tls_addrs:
         site_map[pc] = {'address': pc, 'kind': 'tls', 'register': reg}
 
+    prev_sidx, prev_idx, prev_number = -1, -1, None
     for sidx, idx, pc in svc_addrs:
         address, data, words = sec_words[sidx]
         if pc in targets:
             site_map[pc] = {'address': pc, 'kind': 'syscall', 'number': None}
+            prev_sidx, prev_idx, prev_number = sidx, idx, None
             continue
         start = idx
+        reused_prev = False
         while start > 0:
             prev = start - 1
+            if sidx == prev_sidx and prev == prev_idx:
+                reused_prev = True
+                break
             if is_control_flow(words[prev]):
                 break
             start = prev
             if (address + start * 4) in targets:
                 break
-        number = None
+        number = prev_number if reused_prev else None
         for offset in range(start * 4, idx * 4, 0x4000):
             chunk = data[offset:min(offset + 0x4000, idx * 4)]
             for ip, size, mnemonic, operands in lite.disasm_lite(chunk, address + offset):
-                if (mnemonic == 'b' or mnemonic.startswith(('b.', 'bl', 'br')) or
+                if (mnemonic == 'b' or mnemonic.startswith(('b.', 'bc.', 'bl', 'br')) or
                         mnemonic in ('bti', 'ret', 'retaa', 'retab', 'eret', 'cbz', 'cbnz', 'tbz', 'tbnz')):
                     number = None
                 elif '8' in operands and x8_register.search(operands):
@@ -125,6 +131,7 @@ def scan(elf):
                         elif not write_names or not any(name in ('x8', 'w8') for name in read_names):
                             number = None
         site_map[pc] = {'address': pc, 'kind': 'syscall', 'number': number}
+        prev_sidx, prev_idx, prev_number = sidx, idx, number
 
     x18 = []
     for base_i in range(0, len(x18_cands), 4096):
