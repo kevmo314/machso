@@ -474,6 +474,8 @@ static long aot_brk(long requested) {
         brk_base = brk_top = region;
     }
     if (requested && (uintptr_t)requested >= (uintptr_t)brk_base && (uintptr_t)requested <= (uintptr_t)brk_base+128*1024*1024) {
+        if ((uintptr_t)requested < (uintptr_t)brk_top)
+            memset((void *)requested, 0, (uintptr_t)brk_top - (uintptr_t)requested);
         size_t length = ((uintptr_t)requested-(uintptr_t)brk_base+16383)&~(size_t)16383;
         if (!length || !mprotect(brk_base, length, PROT_READ|PROT_WRITE)) brk_top = (void *)requested;
     }

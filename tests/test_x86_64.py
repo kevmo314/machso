@@ -768,6 +768,40 @@ int main(void) {{
             self.assertIn('g___libc_early_init(1);', native_c)
             self.assertIn('#define AOT_TLS_STATIC_SIZE_OFFSET', native_c)
 
+    @unittest.skipUnless(shutil.which('cc') and __import__('sys').platform.startswith('linux'),
+                         'requires Linux C compiler')
+    def test_aot_brk_zeroes_shrunk_heap_before_regrow(self):
+        native_src = (ROOT / 'aot/native.c').read_text()
+        start = native_src.index('static pthread_mutex_t brk_lock')
+        end = native_src.index('\nstatic long aot_gettimeofday', start)
+        brk_src = native_src[start:end]
+        with tempfile.TemporaryDirectory() as temporary:
+            src = Path(temporary) / 'brk_test.c'
+            src.write_text(f'''
+#include <assert.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <string.h>
+#include <sys/mman.h>
+{brk_src}
+int main(void) {{
+    long base = aot_brk(0);
+    assert(base != 0);
+    long hi = aot_brk(base + 65536);
+    assert(hi == base + 65536);
+    memset((void *)base, 0xaa, 65536);
+    assert(aot_brk(base + 4096) == base + 4096);
+    assert(aot_brk(base + 65536) == base + 65536);
+    unsigned char *p = (unsigned char *)base;
+    for (int i = 0; i < 4096; i++) assert(p[i] == 0xaa);
+    for (int i = 4096; i < 65536; i++) assert(p[i] == 0);
+    return 0;
+}}
+''')
+            exe = Path(temporary) / 'brk_test'
+            subprocess.run(['cc', '-Wall', '-Wextra', '-Werror', str(src), '-lpthread', '-o', str(exe)], check=True)
+            subprocess.run([str(exe)], check=True)
+
     def test_x86_64_call_absorption_tunable_shift_add_and_tid_rseq_bounds(self):
         import struct
         from types import SimpleNamespace

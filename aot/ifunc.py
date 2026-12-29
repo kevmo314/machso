@@ -43,7 +43,7 @@ class Resolver:
             if symbol['name'] == '_rtld_global_ro':
                 return self.RTLD_RO
             if symbol['shndx']:
-                eff_addend = 0 if kind in (6, 7, 1025, 1026) else addend
+                eff_addend = 0 if kind in (6, 7) else addend
                 return symbol['value']+eff_addend
             raise ValueError(f'IFUNC reads unsupported import {symbol["name"]}')
         for p in self.elf.loads:

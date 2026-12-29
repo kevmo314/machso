@@ -232,6 +232,19 @@ jobs:
           ptr = libc.malloc(128)
           assert ptr
           libc.free(ptr)
+          libc.calloc.argtypes = [ctypes.c_size_t, ctypes.c_size_t]
+          libc.calloc.restype = ctypes.c_void_p
+          blocks = [libc.malloc(100000) for _ in range(8)]
+          for b in blocks:
+              assert b
+              libc.memset(b, 0xaa, 100000)
+          for b in reversed(blocks):
+              libc.free(b)
+          for _ in range(8):
+              c = libc.calloc(1, 100000)
+              assert c
+              assert ctypes.string_at(c, 100000) == b'\x00' * 100000, 'calloc returned dirty memory'
+              libc.free(c)
           assert libc.getpid() == os.getpid()
           assert libc.pthread_self() != 0
           print(f'Executed build/glibc-x86_64.dylib live under Rosetta x86_64 (glibc {ver}, incl. memcpy/memmove/memset up to 1 MiB)!', flush=True)
