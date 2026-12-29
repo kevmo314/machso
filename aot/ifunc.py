@@ -20,8 +20,20 @@ class Resolver:
 
     def memory(self, address, size):
         if self.RTLD_RO <= address < self.RTLD_RO+0x10000:
-            # Baseline CPU features: no optional ISA dispatch, 64-byte cache lines.
-            return {24: 16384 if self.machine == 183 else 4096, 120: 64}.get(address-self.RTLD_RO, 0)
+            # Baseline CPU features: no optional ISA dispatch, 64-byte cache lines,
+            # and sane x86-64 cache/non-temporal copy thresholds for init_cacheinfo.
+            fields = {24: 16384 if self.machine == 183 else 4096, 120: 64}
+            if self.machine == 62:
+                fields.update({
+                    0x1e0: 0x8000,    # data_cache_size (32 KiB)
+                    0x1e8: 0x100000,  # shared_cache_size (1 MiB)
+                    0x1f0: 0x100000,  # non_temporal_threshold
+                    0x1f8: 0x100000,  # rep_movsb_threshold (2.39) / memset_non_temporal_threshold (2.43)
+                    0x200: 0x100000,  # rep_movsb_stop_threshold (2.39) / rep_movsb_threshold (2.43)
+                    0x208: 0x100000,  # rep_stosb_threshold (2.39) / rep_movsb_stop_threshold (2.43)
+                    0x210: 0x100000,  # rep_stosb_threshold (2.43)
+                })
+            return fields.get(address-self.RTLD_RO, 0)
         relocation = self.relocations.get(address)
         if relocation:
             _, kind, index, addend = relocation
@@ -42,8 +54,14 @@ class Resolver:
 
     def resolve(self, address, allow_null=False):
         if self.machine == 62:
-            return self._resolve_x86_64(address, allow_null=allow_null)
+            result, _ = self._resolve_x86_64(address, allow_null=allow_null)
+            return result
         return self._resolve_arm64(address)
+
+    def resolve_with_writes(self, address, allow_null=False):
+        if self.machine == 62:
+            return self._resolve_x86_64(address, allow_null=allow_null)
+        return self._resolve_arm64(address), {}
 
     def _resolve_x86_64(self, address, allow_null=False):
         canon = {
@@ -286,10 +304,10 @@ class Resolver:
             elif m == 'ret':
                 result = regs['rax']
                 if result == 0 and allow_null:
-                    return 0
+                    return 0, mem_writes
                 if not any(p[1] & 1 and p[3] <= result < p[3] + p[5] for p in self.elf.loads):
                     raise ValueError('IFUNC did not return an executable address')
-                return result
+                return result, mem_writes
             else:
                 raise ValueError(f'unsupported x86-64 IFUNC instruction at {pc:#x}: {m} {ins.op_str}')
             pc = next_pc

@@ -49,20 +49,80 @@ def _extract_layout_x86_64(elf, symbol):
     decoder = Cs(CS_ARCH_X86, CS_MODE_64)
     decoder.detail = True
     instructions = list(decoder.disasm(elf.read(symbol['value'], symbol['size']), symbol['value']))
+    reg_canon = {
+        'eax': 'rax', 'rax': 'rax', 'ebx': 'rbx', 'rbx': 'rbx',
+        'ecx': 'rcx', 'rcx': 'rcx', 'edx': 'rdx', 'rdx': 'rdx',
+        'esi': 'rsi', 'rsi': 'rsi', 'edi': 'rdi', 'rdi': 'rdi',
+        'r8d': 'r8', 'r8': 'r8', 'r9d': 'r9', 'r9': 'r9',
+        'r10d': 'r10', 'r10': 'r10', 'r11d': 'r11', 'r11': 'r11',
+    }
+    # Track linear multiples of argument 0 (rdi = tunable id) to recover any
+    # compiler strength-reduction of `id * sizeof(tunable_t)` (e.g. imul or shl/add/shl).
+    scale = {'rdi': 1}
     stride = None
     table = None
+    table_regs = set()
     offsets = {}
     for ins in instructions:
         ops = ins.operands
-        if ins.mnemonic == 'lea' and len(ops) == 2 and ops[1].type == X86_OP_MEM and ops[1].mem.base == X86_REG_RIP:
-            if table is None:
-                table = ins.address + ins.size + ops[1].mem.disp
-        elif ins.mnemonic == 'imul' and len(ops) == 3 and ops[2].type == X86_OP_IMM and ops[2].imm >= 64:
-            if stride is None:
-                stride = ops[2].imm
-        elif ins.mnemonic in ('shl', 'sal') and len(ops) == 2 and ops[1].type == X86_OP_IMM and ops[1].imm >= 6:
-            if stride is None:
-                stride = 1 << ops[1].imm
+        if ins.mnemonic == 'lea' and len(ops) == 2 and ops[1].type == X86_OP_MEM:
+            dst = reg_canon.get(ins.reg_name(ops[0].reg)) if ops[0].type == X86_OP_REG else None
+            mem = ops[1].mem
+            if mem.base == X86_REG_RIP:
+                if table is None:
+                    table = ins.address + ins.size + mem.disp
+                    if dst:
+                        table_regs.add(dst)
+                if dst:
+                    scale.pop(dst, None)
+            else:
+                base = reg_canon.get(ins.reg_name(mem.base)) if mem.base else None
+                idx = reg_canon.get(ins.reg_name(mem.index)) if mem.index else None
+                if base in table_regs and idx in scale and mem.disp == 0:
+                    val = scale[idx] * mem.scale
+                    if val >= 64 and stride is None:
+                        stride = val
+                elif idx in table_regs and base in scale and mem.scale == 1 and mem.disp == 0:
+                    val = scale[base]
+                    if val >= 64 and stride is None:
+                        stride = val
+                elif dst and mem.disp == 0:
+                    total = (scale[base] if base in scale else 0) + (scale[idx] * mem.scale if idx in scale else 0)
+                    if (base is None or base in scale) and (idx is None or idx in scale) and total:
+                        scale[dst] = total
+                    else:
+                        scale.pop(dst, None)
+        elif ins.mnemonic == 'mov' and len(ops) == 2 and ops[0].type == X86_OP_REG and ops[1].type == X86_OP_REG:
+            dst = reg_canon.get(ins.reg_name(ops[0].reg))
+            src = reg_canon.get(ins.reg_name(ops[1].reg))
+            if dst:
+                if src in scale:
+                    scale[dst] = scale[src]
+                else:
+                    scale.pop(dst, None)
+        elif ins.mnemonic == 'imul' and len(ops) == 3 and ops[0].type == X86_OP_REG and ops[1].type == X86_OP_REG and ops[2].type == X86_OP_IMM:
+            dst = reg_canon.get(ins.reg_name(ops[0].reg))
+            src = reg_canon.get(ins.reg_name(ops[1].reg))
+            if dst and src in scale:
+                scale[dst] = scale[src] * ops[2].imm
+                if scale[dst] >= 64 and stride is None:
+                    stride = scale[dst]
+        elif ins.mnemonic in ('shl', 'sal') and len(ops) == 2 and ops[0].type == X86_OP_REG and ops[1].type == X86_OP_IMM:
+            dst = reg_canon.get(ins.reg_name(ops[0].reg))
+            if dst in scale:
+                scale[dst] <<= ops[1].imm
+                if scale[dst] >= 64 and stride is None:
+                    stride = scale[dst]
+        elif ins.mnemonic == 'add' and len(ops) == 2 and ops[0].type == X86_OP_REG and ops[1].type == X86_OP_REG:
+            dst = reg_canon.get(ins.reg_name(ops[0].reg))
+            src = reg_canon.get(ins.reg_name(ops[1].reg))
+            if dst in scale and src in scale:
+                scale[dst] += scale[src]
+        elif ins.mnemonic == 'sub' and len(ops) == 2 and ops[0].type == X86_OP_REG and ops[1].type == X86_OP_REG:
+            dst = reg_canon.get(ins.reg_name(ops[0].reg))
+            src = reg_canon.get(ins.reg_name(ops[1].reg))
+            if dst in scale and src in scale:
+                scale[dst] -= scale[src]
         elif ins.mnemonic == 'mov' and len(ops) == 2 and ops[0].type == X86_OP_REG and ops[1].type == X86_OP_MEM:
             if ops[1].mem.base != X86_REG_RIP and ops[1].mem.disp > 0:
                 if ops[0].size == 4:
@@ -74,8 +134,8 @@ def _extract_layout_x86_64(elf, symbol):
         elif ins.mnemonic == 'movzx' and len(ops) == 2 and ops[1].type == X86_OP_MEM and ops[1].size == 1 and ops[1].mem.disp > 0:
             offsets.setdefault('initialized', ops[1].mem.disp)
     supported_layouts = (
-        (136, {'type': 48, 'value': 88, 'initialized': 104}),  # glibc 2.43 x86-64
-        (128, {'type': 48, 'value': 88, 'initialized': 104}),  # glibc 2.39 x86-64
+        (136, {'type': 48, 'value': 88, 'initialized': 104}),  # glibc 2.39 & 2.43 x86-64
+        (128, {'type': 48, 'value': 88, 'initialized': 104}),
         (120, {'type': 40, 'value': 80, 'initialized': 96}),   # glibc 2.40-2.42 x86-64
     )
     return table, stride, offsets, supported_layouts

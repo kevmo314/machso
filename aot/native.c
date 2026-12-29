@@ -40,31 +40,12 @@ unsigned char aot_import__rtld_global[0x10000];
 char **aot_import__dl_argv;
 int aot_import___libc_enable_secure;
 void *aot_import___libc_stack_end;
+#ifndef AOT_RSEQ_OFFSET
+#define AOT_RSEQ_OFFSET 0xf00
+#endif
 #ifdef __x86_64__
-ptrdiff_t aot_import___rseq_offset = 0xf00;
-uint32_t aot_xsave_mask_lo;
-static void aot_init_xsave(void) {
-    uint32_t eax, ebx, ecx, edx;
-    __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1), "c"(0));
-    if (!(ecx & (1u << 27))) return; /* OSXSAVE not enabled */
-    uint32_t xcr0_lo, xcr0_hi;
-    __asm__ volatile("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0));
-    (void)xcr0_hi;
-    uint32_t want = xcr0_lo & 0xe6u; /* SSE, AVX/YMM, AVX-512 opmask/ZMM */
-    if (!want) return;
-    uint32_t max_bytes = 576;
-    for (uint32_t bit = 2; bit <= 7; bit++) {
-        if (!(want & (1u << bit))) continue;
-        __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0x0du), "c"(bit));
-        if (eax == 0 || ebx == 0 || eax > 2688 || ebx > 2688 - eax) {
-            if (bit >= 5) want &= ~0xe0u;
-            else want &= ~(1u << bit);
-            continue;
-        }
-        if (ebx + eax > max_bytes) max_bytes = ebx + eax;
-    }
-    if (want && max_bytes <= 2688) aot_xsave_mask_lo = want;
-}
+ptrdiff_t aot_import___rseq_offset = AOT_RSEQ_OFFSET;
+/* AOT_XSAVE_CODE */
 #else
 ptrdiff_t aot_import___rseq_offset = -0xf00;
 #endif
@@ -107,7 +88,7 @@ void *aot_thread_pointer(void) {
 #ifndef AOT_STANDALONE_RUNTIME
         *(uint32_t *)(tp + AOT_TID_OFFSET) = aot_thread_tid;
 #endif
-        *(int32_t *)(tp + 0xf00 + 4) = -1;
+        *(int32_t *)(tp + AOT_RSEQ_OFFSET + 4) = -1;
 #else
         /* The pthread descriptor precedes TP; tid sits at TP - AOT_TID_OFFSET.
          * Recursive mutexes require a nonzero thread ID. Mark rseq cpu_id as
@@ -152,6 +133,13 @@ __attribute__((constructor)) static void aot_initialize(void) {
 #ifdef __x86_64__
     aot_init_xsave();
     *(uintptr_t *)(aot_import__rtld_global_ro+24) = 4096;
+    *(uint64_t *)(aot_import__rtld_global_ro+0x1e0) = 0x8000;
+    *(uint64_t *)(aot_import__rtld_global_ro+0x1e8) = 0x100000;
+    *(uint64_t *)(aot_import__rtld_global_ro+0x1f0) = 0x100000;
+    *(uint64_t *)(aot_import__rtld_global_ro+0x1f8) = 0x100000;
+    *(uint64_t *)(aot_import__rtld_global_ro+0x200) = 0x100000;
+    *(uint64_t *)(aot_import__rtld_global_ro+0x208) = 0x100000;
+    *(uint64_t *)(aot_import__rtld_global_ro+0x210) = 0x100000;
 #else
     *(uintptr_t *)(aot_import__rtld_global_ro+24) = 16384;
 #endif

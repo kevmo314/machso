@@ -207,17 +207,34 @@ jobs:
           libc.malloc.argtypes = [ctypes.c_size_t]
           libc.malloc.restype = ctypes.c_void_p
           libc.free.argtypes = [ctypes.c_void_p]
+          libc.memcpy.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+          libc.memcpy.restype = ctypes.c_void_p
+          libc.memmove.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+          libc.memmove.restype = ctypes.c_void_p
+          libc.memset.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t]
+          libc.memset.restype = ctypes.c_void_p
           libc.getpid.restype = ctypes.c_int
           libc.pthread_self.restype = ctypes.c_uint64
           ver = libc.gnu_get_libc_version().decode()
           assert ver.startswith('2.'), ver
           assert libc.strlen(b'machso-x86_64') == 13
+          for sz in (200, 4096, 1024 * 1024):
+              src = (ctypes.c_ubyte * sz)(*(i & 0xff for i in range(sz)))
+              dst = (ctypes.c_ubyte * sz)()
+              libc.memcpy(dst, src, sz)
+              assert bytes(dst) == bytes(src), f'memcpy failed at {sz}'
+              libc.memset(dst, 0x5a, sz)
+              assert bytes(dst) == b'\x5a' * sz, f'memset failed at {sz}'
+              ov = (ctypes.c_ubyte * (sz + 64))(*(i & 0xff for i in range(sz + 64)))
+              expected = bytes(ov[:sz])
+              libc.memmove(ctypes.addressof(ov) + 32, ctypes.addressof(ov), sz)
+              assert bytes(ov[32:32 + sz]) == expected, f'memmove failed at {sz}'
           ptr = libc.malloc(128)
           assert ptr
           libc.free(ptr)
           assert libc.getpid() == os.getpid()
           assert libc.pthread_self() != 0
-          print(f'Executed build/glibc-x86_64.dylib live under Rosetta x86_64 (glibc {ver})!')
+          print(f'Executed build/glibc-x86_64.dylib live under Rosetta x86_64 (glibc {ver}, incl. memcpy/memmove/memset up to 1 MiB)!')
           PY
           else
             echo 'Rosetta x86_64 runtime not available on this runner; link & codesign verified.'

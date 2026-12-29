@@ -95,6 +95,13 @@ def _is_direct_jump(ins):
             len(ins.operands) == 1 and ins.operands[0].type == X86_OP_IMM)
 
 
+def _is_direct_call(ins):
+    if not ins.id:
+        return False
+    return (_base_mnemonic(ins.mnemonic) == 'call' and
+            len(ins.operands) == 1 and ins.operands[0].type == X86_OP_IMM)
+
+
 def _is_ret(ins):
     if not ins.id:
         return False
@@ -355,6 +362,12 @@ def scan_x86_64(elf):
                     'base': _base_mnemonic(ins.mnemonic), 'target': ins.operands[0].imm,
                     'replayable': False, 'trailing_cf': True,
                 }
+            elif _is_direct_call(ins):
+                info = {
+                    'address': ins.address, 'size': ins.size, 'kind': 'call',
+                    'target': ins.operands[0].imm,
+                    'replayable': False, 'trailing_cf': True,
+                }
             elif _is_ret(ins):
                 info = {
                     'address': ins.address, 'size': ins.size, 'kind': 'ret',
@@ -468,11 +481,31 @@ def scan_x86_64(elf):
                     expanded = True
             if not expanded:
                 break
+        # If still < 5 bytes and the previous instruction falls through into lo
+        # (a conditional direct jcc or a direct call returning to lo), try backward
+        # expansion BEFORE redirecting a following branch target.
+        while total < 5 and lo > 0:
+            cur_ins = annotated[lo][0]
+            if _base_mnemonic(cur_ins.mnemonic) in ('endbr64', 'endbr32'):
+                break
+            if cur_ins.address in targets and not is_redirectable(sec_idx, lo):
+                break
+            prev_idx = lo - 1
+            prev_ins, prev_kind, prev_info = annotated[prev_idx]
+            if (prev_kind in ('syscall', 'fs') or prev_info['replayable'] or
+                    prev_info['kind'] == 'call' or
+                    (prev_info['kind'] == 'branch' and prev_info['base'] != 'jmp')):
+                if cur_ins.address in targets:
+                    absorbed_entries.add(cur_ins.address)
+                lo = prev_idx
+                total += prev_ins.size
+                continue
+            break
         # If still < 5 bytes and execution falls straight through into a successor whose
         # only incoming edges are direct jmp/jcc instructions, absorb it and redirect those branches.
         while total < 5 and hi + 1 < len(annotated):
             cur_ins = annotated[hi][0]
-            if _is_control_flow(cur_ins):
+            if _is_control_flow(cur_ins) and annotated[hi][2]['kind'] != 'call':
                 break
             nxt_idx = hi + 1
             nxt_ins, nxt_kind, nxt_info = annotated[nxt_idx]
@@ -486,27 +519,8 @@ def scan_x86_64(elf):
                 break
             hi = nxt_idx
             total += nxt_ins.size
-            if nxt_info['trailing_cf']:
+            if nxt_info['trailing_cf'] and nxt_info['kind'] != 'call':
                 break
-        # If still < 5 bytes and the previous instruction is a conditional direct jump
-        # falling straight through into lo (and lo is either not a target or redirectable),
-        # absorb the preceding jcc so its fallthrough enters the trampoline.
-        while total < 5 and lo > 0:
-            cur_ins = annotated[lo][0]
-            if _base_mnemonic(cur_ins.mnemonic) in ('endbr64', 'endbr32'):
-                break
-            if cur_ins.address in targets and not is_redirectable(sec_idx, lo):
-                break
-            prev_idx = lo - 1
-            prev_ins, prev_kind, prev_info = annotated[prev_idx]
-            if (prev_kind in ('syscall', 'fs') or prev_info['replayable'] or
-                    (prev_info['kind'] == 'branch' and prev_info['base'] != 'jmp')):
-                if cur_ins.address in targets:
-                    absorbed_entries.add(cur_ins.address)
-                lo = prev_idx
-                total += prev_ins.size
-                continue
-            break
         if total < 5:
             ins = annotated[idx][0]
             raise ValueError(
@@ -638,6 +652,7 @@ def save_frame_x86_64():
     lines = [
         'lea rsp, [rsp - 128]',
         'pushfq',
+        'cld',
         'lea rsp, [rsp - 152]',
     ]
     for reg, off in GPR_OFFSETS.items():
@@ -800,6 +815,7 @@ def lower_window_x86_64(window, redirected_targets=()):
             lines += [
                 'pushfq',
                 f'pop qword ptr [{frame_reg} + 136]',
+                'cld',
             ]
             for reg, off in GPR_OFFSETS.items():
                 if reg not in ('rsp', frame_reg, ea_reg):
@@ -826,6 +842,11 @@ def lower_window_x86_64(window, redirected_targets=()):
                 in_frame = False
             lines.append('.byte ' + ','.join(str(b) for b in item['bytes']))
             terminated = True
+        elif kind == 'call':
+            if in_frame:
+                lines += restore_frame_x86_64()
+                in_frame = False
+            lines.append(f'call {target_label(item["target"])}')
         elif kind == 'branch':
             if in_frame:
                 lines += restore_frame_x86_64()
@@ -857,10 +878,19 @@ def emit_x86_64(source, directory, plan=None):
         windows, syscall_sites, fs_sites = scan_x86_64(elf)
 
     resolver = Resolver(elf)
-    ifuncs = {s['value']: resolver.resolve(s['value']) for s in elf.symbols if s['info'] & 15 == 10}
+    ifuncs = {}
+    ifunc_mem_writes = {}
+    for s in elf.symbols:
+        if s['info'] & 15 == 10 and s['value'] not in ifuncs:
+            value, writes = resolver.resolve_with_writes(s['value'])
+            ifuncs[s['value']] = value
+            ifunc_mem_writes.update(writes)
     for _, kind, _, addend in elf.relocs:
         if kind == 37:  # R_X86_64_IRELATIVE
-            ifuncs.setdefault(addend, resolver.resolve(addend, allow_null=True))
+            if addend not in ifuncs:
+                value, writes = resolver.resolve_with_writes(addend, allow_null=True)
+                ifuncs[addend] = value
+                ifunc_mem_writes.update(writes)
 
     exports = {}
     versions = (struct.unpack('<' + 'H' * len(elf.symbols), elf.read(elf.tag(0x6ffffff0), 2 * len(elf.symbols)))
@@ -934,6 +964,23 @@ def emit_x86_64(source, directory, plan=None):
         else:
             raise ValueError(f'unsupported x86-64 AOT relocation {kind}')
         replacements[target] = (16 if kind == 36 else 8, replacement)
+
+    # Persist data/bss writes made by relocation-time IFUNC initializers (e.g. glibc init_cacheinfo).
+    if ifunc_mem_writes:
+        sorted_addrs = sorted(ifunc_mem_writes)
+        i = 0
+        while i < len(sorted_addrs):
+            start = sorted_addrs[i]
+            buf = bytearray([ifunc_mem_writes[start]])
+            j = i + 1
+            while j < len(sorted_addrs) and sorted_addrs[j] == start + len(buf):
+                buf.append(ifunc_mem_writes[sorted_addrs[j]])
+                j += 1
+            end = start + len(buf)
+            if any(not (r_addr + r_sz <= start or end <= r_addr) for r_addr, (r_sz, _) in replacements.items()):
+                raise ValueError(f'IFUNC initializer write {start:#x}..{end:#x} overlaps another replacement')
+            replacements[start] = (len(buf), '\n'.join(literal_bytes(bytes(buf))))
+            i = j
 
     if plan:
         for index in plan.definitions:

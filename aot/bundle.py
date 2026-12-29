@@ -5,7 +5,7 @@ from pathlib import Path
 from machso import align
 from aot.graph import Graph, exported
 from aot.emit import emit, scan, save_frame, restore_frame, lower_x18, ELF_BASE
-from aot.lower import emit_native, extract_tid_offset, PROVIDED_LOADER_IMPORTS
+from aot.lower import emit_native, extract_tid_offset, extract_rseq_offset, PROVIDED_LOADER_IMPORTS, X86_64_XSAVE_INIT_C
 
 
 @dataclass
@@ -38,7 +38,7 @@ class Plan:
 
 def trampoline_layout_x86_64(start, extent, windows, identifier):
     """Reserve a nearby prefix trampoline segment within x86-64 rel32 (±2 GiB) reach."""
-    # Each lowered window takes at most ~512 B per item (vector save/restore is shared).
+    # Each lowered window reserves 768 B per item (vector save/restore is shared).
     size = align(1024 + sum(max(256, 768 * len(w.get('items', ()))) for w in windows), 0x1000)
     extent = align(extent, 0x1000)
     image_base = start + size
@@ -292,10 +292,11 @@ class Bundle:
             if loader is None:
                 raise ValueError('glibc bootstrap requires its matching loader binary for tunable defaults')
             tid_offset = extract_tid_offset(self.core.elf)
+            rseq_offset = extract_rseq_offset(self.core.elf)
             report = emit_native(directory, report, extract(loader.elf),
                                  core_initializers=len(components[self.core.index]['initializers']),
                                  tid_offset=tid_offset, architecture=self.architecture,
-                                 tls_tp_offset=self.tls_tp_offset)
+                                 tls_tp_offset=self.tls_tp_offset, rseq_offset=rseq_offset)
             report['tid_offset'] = tid_offset
             native = (directory/'native.c').read_text()
             # Generate static module access from the TLS plan, without a loader.
@@ -330,31 +331,7 @@ class Bundle:
             native = '#include <stdint.h>\n#include <crt_externs.h>\n'
             native += 'struct tlv {void *(*address)(struct tlv *); uintptr_t key,offset;};\nextern struct tlv aot_tls_descriptor;\n'
             if self.machine == 62:
-                native += 'uint32_t aot_xsave_mask_lo;\n'
-                native += (
-                    'static void aot_init_xsave(void) {\n'
-                    '    uint32_t eax, ebx, ecx, edx;\n'
-                    '    __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1), "c"(0));\n'
-                    '    if (!(ecx & (1u << 27))) return;\n'
-                    '    uint32_t xcr0_lo, xcr0_hi;\n'
-                    '    __asm__ volatile("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0));\n'
-                    '    (void)xcr0_hi;\n'
-                    '    uint32_t want = xcr0_lo & 0xe6u;\n'
-                    '    if (!want) return;\n'
-                    '    uint32_t max_bytes = 576;\n'
-                    '    for (uint32_t bit = 2; bit <= 7; bit++) {\n'
-                    '        if (!(want & (1u << bit))) continue;\n'
-                    '        __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0x0du), "c"(bit));\n'
-                    '        if (eax == 0 || ebx == 0 || eax > 2688 || ebx > 2688 - eax) {\n'
-                    '            if (bit >= 5) want &= ~0xe0u;\n'
-                    '            else want &= ~(1u << bit);\n'
-                    '            continue;\n'
-                    '        }\n'
-                    '        if (ebx + eax > max_bytes) max_bytes = ebx + eax;\n'
-                    '    }\n'
-                    '    if (want && max_bytes <= 2688) aot_xsave_mask_lo = want;\n'
-                    '}\n'
-                )
+                native += X86_64_XSAVE_INIT_C
                 native += 'static _Thread_local int aot_thread_initialized;\n'
                 native += 'static const uintptr_t aot_stack_guard = 0x51a7603952b34800ULL;\n'
                 native += 'static const uintptr_t aot_ptr_guard = 0x91c57380ea2764bcULL;\n'

@@ -193,9 +193,21 @@ jobs:
           assert lib.raw_getpid() == os.getpid(), (lib.raw_getpid(), os.getpid())
           libc = ctypes.CDLL('./build/glibc-x86_64.dylib')
           libc.gnu_get_libc_version.restype = ctypes.c_char_p
+          libc.memcpy.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+          libc.memmove.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+          libc.memset.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t]
           libc.getpid.restype = ctypes.c_int
           libc.pthread_self.restype = ctypes.c_uint64
           assert libc.gnu_get_libc_version().decode().startswith('2.')
+          for sz in (200, 4096, 1024 * 1024):
+              src = (ctypes.c_ubyte * sz)(*(i & 0xff for i in range(sz)))
+              dst = (ctypes.c_ubyte * sz)()
+              libc.memcpy(dst, src, sz)
+              assert bytes(dst) == bytes(src), f'memcpy failed at {sz}'
+              libc.memset(dst, 0x5a, sz)
+              assert bytes(dst) == b'\x5a' * sz, f'memset failed at {sz}'
+              libc.memmove(dst, src, sz)
+              assert bytes(dst) == bytes(src), f'memmove failed at {sz}'
           assert libc.getpid() == os.getpid()
           assert libc.pthread_self() != 0
           print('Executed intel.dylib and glibc-x86_64.dylib live under Rosetta x86_64!')

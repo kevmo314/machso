@@ -641,10 +641,8 @@ int main(void) {{
                          'requires Linux x86-64 C compiler')
     def test_x86_64_xsave_preserves_avx_ymm_registers_across_vzeroupper(self):
         from aot.emit_x86_64 import save_frame_x86_64, restore_frame_x86_64, vec_helpers_x86_64
-        native_src = (ROOT / 'aot/native.c').read_text()
-        xsave_start = native_src.index('uint32_t aot_xsave_mask_lo;')
-        xsave_end = native_src.index('\n#else\nptrdiff_t aot_import___rseq_offset', xsave_start)
-        xsave_c = native_src[xsave_start:xsave_end]
+        from aot.lower import X86_64_XSAVE_INIT_C
+        xsave_c = X86_64_XSAVE_INIT_C
 
         asm = ['.intel_syntax noprefix', '.text', '.globl test_trampoline', 'test_trampoline:']
         asm += save_frame_x86_64()
@@ -665,6 +663,10 @@ int main(void) {{
 {xsave_c}
 extern void test_trampoline(void);
 void clobber_vectors(void) {{
+    /* Verify DF=0 inside native C helper even when guest had STD set. */
+    uint64_t rflags;
+    __asm__ volatile("pushfq; pop %0" : "=r"(rflags));
+    assert((rflags & (1ULL << 10)) == 0);
     /* Clobber all XMMs and, if AVX is enabled, execute vzeroupper to wipe upper YMM halves. */
     __asm__ volatile("pxor %%xmm0, %%xmm0; pxor %%xmm7, %%xmm7" ::: "xmm0", "xmm7");
     if (aot_xsave_mask_lo & 4u) {{
@@ -674,12 +676,19 @@ void clobber_vectors(void) {{
 static void run_sse_check(void) {{
     uint64_t in0[2] = {{0x1122334455667788ULL, 0x99aabbccddeeff00ULL}};
     uint64_t out0[2] = {{0, 0}};
+    uint64_t *out_ptr = out0;
+    uint64_t flags_after = 0;
     __asm__ volatile(
-        "movdqu (%1), %%xmm0\\n"
+        "movdqu (%2), %%xmm0\\n"
+        "std\\n"
         "call test_trampoline\\n"
-        "movdqu %%xmm0, (%0)\\n"
-        :: "r"(out0), "r"(in0) : "xmm0", "memory"
+        "pushfq\\n"
+        "pop %0\\n"
+        "cld\\n"
+        "movdqu %%xmm0, (%1)\\n"
+        : "=&r"(flags_after) : "r"(out_ptr), "r"(in0) : "xmm0", "memory"
     );
+    assert((flags_after & (1ULL << 10)) != 0); /* guest DF restored */
     assert(memcmp(in0, out0, 16) == 0);
 }}
 static void run_avx_check(void) {{
@@ -747,6 +756,80 @@ int main(void) {{
             self.assertEqual(report['tid_offset'], tid_offset)
             self.assertGreater(len(report['loader_tunables']), 10)
             self.assertEqual(report['missing_required'], [])
+            # Verify init_cacheinfo's non-zero 1 MiB threshold (.quad 0x100000)
+            # was persisted into the emitted image.S rather than left as zero in .bss.
+            mod_dir = report['native_build']['modules'][0]
+            image_s = (Path(temporary) / 'glibc-x86-prepared' / mod_dir / 'image.S').read_text()
+            self.assertIn('.quad 0x100000', image_s)
+
+    def test_x86_64_call_absorption_tunable_shift_add_and_tid_rseq_bounds(self):
+        import struct
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from aot.emit_x86_64 import lower_window_x86_64
+        from aot.lower import extract_tid_offset, extract_rseq_offset
+        from aot.tunables import extract as extract_tunables
+
+        # 1. 4-byte %fs: sandwiched between two 5-byte direct calls (glibc 2.39 pattern).
+        # 0x1000: call 0x1020 (e8 1b 00 00 00)
+        # 0x1005: mov rdi, qword ptr fs:[rbx] (64 48 8b 3b)
+        # 0x1009: call 0x1020 (e8 12 00 00 00)
+        # 0x100e: jmp 0x1020  (eb 10)
+        call_code = bytes.fromhex('e81b000000' + '64488b3b' + 'e812000000' + 'eb10') + b'\x90' * 0x20 + b'\xc3'
+        with patch('aot.emit_x86_64.executable_sections', return_value=[(0x1000, call_code)]):
+            windows, _, _ = scan_x86_64(None)
+        self.assertEqual(len(windows), 1)
+        lines, _, _ = lower_window_x86_64(windows[0])
+        self.assertIn('call Lelf_1020', lines)
+        self.assertIn('cld', lines)
+
+        # 2. glibc 2.39 x86-64 tunable stride via shl 4; add; shl 3 (= 136 bytes).
+        # 0x1000: lea r9, [rip + 0xf9] (table at 0x1100)
+        # mov rax, rdi; shl rax, 4; add rax, rdi; shl rax, 3; lea rsi, [r9+rax]
+        # mov r8d, [rsi+0x30]; mov rax, [rsi+0x58]; cmp byte ptr [rsi+0x68], 0; ret
+        tun_code = bytes.fromhex(
+            '4c8d0df9000000'        # 0x1000 (7B): lea r9, [rip + 0xf9] -> 0x1100
+            '4889f8'                # mov rax, rdi
+            '48c1e004'              # shl rax, 4
+            '4801f8'                # add rax, rdi
+            '48c1e003'              # shl rax, 3
+            '498d3401'              # lea rsi, [r9 + rax]
+            '448b4630'              # mov r8d, dword ptr [rsi + 0x30]
+            '488b4658'              # mov rax, qword ptr [rsi + 0x58]
+            '807e6800'              # cmp byte ptr [rsi + 0x68], 0
+            'c3'
+        )
+        entry = bytearray(136)
+        entry[:18] = b'glibc.cpu.hwcaps\x00\x00'
+        struct.pack_into('<I', entry, 48, 3)
+        table_bytes = bytes(entry) + bytes(136)
+        mem = tun_code.ljust(0x100, b'\x90') + table_bytes
+        ld_elf = SimpleNamespace(
+            machine=62,
+            symbols=[{'name': '__tunable_get_val', 'shndx': 1, 'value': 0x1000, 'size': len(tun_code)}],
+            read=lambda addr, size: mem[addr - 0x1000:addr - 0x1000 + size],
+        )
+        entries = extract_tunables(ld_elf)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]['name'], 'glibc.cpu.hwcaps')
+
+        # 3. x86-64 TID offset out-of-bounds (0x1000 or 0xf00) must be rejected; rseq from sched_getcpu (0x924 -> 0x920).
+        self_bytes = bytes.fromhex('64488b042510000000c3')  # mov rax, fs:[0x10]; ret
+        bad_lock = bytes.fromhex('648b0c2500100000c3')      # mov ecx, fs:[0x1000]; ret
+        rseq_fn = bytes.fromhex('648b042524090000c3')       # mov eax, fs:[0x924]; ret
+        blob = self_bytes.ljust(0x20, b'\x90') + bad_lock.ljust(0x20, b'\x90') + rseq_fn
+        fake_libc = SimpleNamespace(
+            machine=62,
+            symbols=[
+                {'name': 'pthread_self', 'shndx': 1, 'value': 0x1000, 'size': len(self_bytes), 'version_hidden': False},
+                {'name': 'pthread_mutex_lock', 'shndx': 1, 'value': 0x1020, 'size': len(bad_lock), 'version_hidden': False},
+                {'name': 'sched_getcpu', 'shndx': 1, 'value': 0x1040, 'size': len(rseq_fn), 'version_hidden': False},
+            ],
+            read=lambda addr, size: blob[addr - 0x1000:addr - 0x1000 + size],
+        )
+        with self.assertRaisesRegex(ValueError, 'pthread descriptor layout'):
+            extract_tid_offset(fake_libc)
+        self.assertEqual(extract_rseq_offset(fake_libc), 0x920)
 
 
 if __name__ == '__main__':

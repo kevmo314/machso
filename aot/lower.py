@@ -144,6 +144,58 @@ PROVIDED_LOADER_IMPORTS = {
 }
 
 
+X86_64_XSAVE_INIT_C = '''uint32_t aot_xsave_mask_lo;
+static void aot_init_xsave(void) {
+    uint32_t eax, ebx, ecx, edx;
+    __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1), "c"(0));
+    if (!(ecx & (1u << 27))) return; /* OSXSAVE not enabled */
+    uint32_t xcr0_lo, xcr0_hi;
+    __asm__ volatile("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0));
+    (void)xcr0_hi;
+    if ((xcr0_lo & 0x06u) == 0) return; /* OS has not enabled SSE/AVX XSAVE state */
+    /* Query CPU-supported XCR0 bits via leaf 0xD subleaf 0 so lazily-enabled macOS
+     * AVX-512 state is also saved when active; xsave64/xrstor64 mask with XCR0. */
+    __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0x0du), "c"(0));
+    uint32_t want = eax & 0xe6u;
+    if (!want) return;
+    uint32_t max_bytes = 576;
+    for (uint32_t bit = 2; bit <= 7; bit++) {
+        if (!(want & (1u << bit))) continue;
+        __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0x0du), "c"(bit));
+        if (eax == 0 || ebx == 0 || eax > 2688 || ebx > 2688 - eax) {
+            if (bit >= 5) want &= ~0xe0u;
+            else want &= ~(1u << bit);
+            continue;
+        }
+        if (ebx + eax > max_bytes) max_bytes = ebx + eax;
+    }
+    if (want && max_bytes <= 2688) aot_xsave_mask_lo = want;
+}
+'''
+
+
+def extract_rseq_offset(elf):
+    """Return TP-relative rseq area offset on x86-64 (0xf00 for __rseq_offset imports, else from sched_getcpu)."""
+    if getattr(elf, 'machine', 183) != 62:
+        return 0xf00
+    if any(s['name'] == '__rseq_offset' and not s['shndx'] for s in elf.symbols):
+        return 0xf00
+    sym = next((s for s in elf.symbols if s['name'] == 'sched_getcpu' and s['shndx'] and not s['version_hidden']), None)
+    if sym:
+        from capstone import Cs, CS_ARCH_X86, CS_MODE_64
+        from capstone.x86 import X86_OP_MEM, X86_OP_REG, X86_REG_FS
+        cs = Cs(CS_ARCH_X86, CS_MODE_64)
+        cs.detail = True
+        for ins in cs.disasm(elf.read(sym['value'], min(sym['size'] or 64, 64)), sym['value']):
+            if (ins.mnemonic == 'mov' and len(ins.operands) == 2 and
+                    ins.operands[0].type == X86_OP_REG and ins.operands[0].size == 4 and
+                    ins.operands[1].type == X86_OP_MEM and ins.operands[1].mem.segment == X86_REG_FS and
+                    ins.operands[1].mem.base == 0 and ins.operands[1].mem.index == 0 and
+                    0x40 <= ins.operands[1].mem.disp <= 0xffc):
+                return ins.operands[1].mem.disp - 4
+    return 0xf00
+
+
 def extract_tid_offset(elf):
     """Derive TP-relative &pthread.tid offset directly from glibc's pthread_self and pthread_mutex_lock."""
     def find_sym(name):
@@ -171,7 +223,7 @@ def extract_tid_offset(elf):
                     ins.operands[0].type == X86_OP_REG and ins.operands[0].size == 4 and
                     ins.operands[1].type == X86_OP_MEM and ins.operands[1].mem.segment == X86_REG_FS and
                     ins.operands[1].mem.base == 0 and ins.operands[1].mem.index == 0 and
-                    0 < ins.operands[1].mem.disp <= 0x1000):
+                    0x38 <= ins.operands[1].mem.disp and ins.operands[1].mem.disp + 4 <= 0xf00):
                 tid_offset = ins.operands[1].mem.disp
                 break
         if not self_ok or tid_offset is None:
@@ -207,14 +259,19 @@ def extract_tid_offset(elf):
 
 
 def emit_native(directory, manifest, tunables=None, core_initializers=None, tid_offset=0x670,
-                architecture='arm64', tls_tp_offset=0x1000, include_glibc=True):
+                architecture='arm64', tls_tp_offset=0x1000, include_glibc=True, rseq_offset=0xf00):
     ops = OPERATIONS_X86_64 if architecture == 'x86_64' else OPERATIONS
     arities = ARITIES_X86_64 if architecture == 'x86_64' else ARITIES
     template = Path(__file__).with_name('native.c').read_text()
-    defines = [f'#define AOT_TID_OFFSET {hex(tid_offset)}', f'#define AOT_TLS_TP_OFFSET {hex(tls_tp_offset)}']
+    defines = [
+        f'#define AOT_TID_OFFSET {hex(tid_offset)}',
+        f'#define AOT_TLS_TP_OFFSET {hex(tls_tp_offset)}',
+        f'#define AOT_RSEQ_OFFSET {hex(rseq_offset)}',
+    ]
     if not include_glibc:
         defines.append('#define AOT_STANDALONE_RUNTIME 1')
     template = '\n'.join(defines) + '\n' + template
+    template = template.replace('/* AOT_XSAVE_CODE */', X86_64_XSAVE_INIT_C)
     template = template.replace('/* AOT_FUTEX_CODE */', Path(__file__).with_name('native_futex.c').read_text())
     init_count = len(manifest.get('initializers', ())) if core_initializers is None else core_initializers
     init_decls = '\n'.join(f'extern void aot_original_init_{i}(int, char **, char **);' for i in range(init_count))
