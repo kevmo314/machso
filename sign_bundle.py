@@ -23,11 +23,11 @@ def sign_bundle(output, identity='-'):
     return report
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(argv=None, prog=None):
+    parser = argparse.ArgumentParser(prog=prog, description=__doc__)
     parser.add_argument('output', type=Path)
     parser.add_argument('--identity', default='-', help='codesign identity; default is ad-hoc signing')
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     try:
         sign_bundle(args.output, args.identity)
     except (ValueError, OSError, KeyError, subprocess.CalledProcessError) as error:

@@ -7,11 +7,12 @@ import tarfile
 import tempfile
 import urllib.request
 
+from aot import __version__
 from aot.macho import file_hash
 
 
 class UbuntuDependencies:
-    USER_AGENT = 'machso/0.1 (+https://github.com/kevmo314/machso)'
+    USER_AGENT = f'machso/{__version__} (+https://github.com/kevmo314/machso)'
 
     def __init__(self, cache, keyring='/usr/share/keyrings/ubuntu-archive-keyring.gpg',
                  mirror=None, user_agent=USER_AGENT, architecture='arm64'):

@@ -24,6 +24,13 @@ jobs:
             libc6-arm64-cross libgcc-s1-arm64-cross libstdc++6-arm64-cross g++-aarch64-linux-gnu
       - name: Run unit tests
         run: uv run --extra headers python -m unittest discover -s tests -p 'test_*.py' -v
+      - name: Build and smoke-test wheel package
+        run: |
+          uv build --out-dir dist
+          uv venv /tmp/machso-wheel-venv
+          uv pip install --python /tmp/machso-wheel-venv/bin/python dist/*.whl
+          (cd /tmp && /tmp/machso-wheel-venv/bin/machso --version)
+          (cd /tmp && /tmp/machso-wheel-venv/bin/machso compile --help >/dev/null)
       - name: Smoke test Ubuntu Noble ARM64 package acquisition
         run: |
           uv run python - <<'PY'
@@ -39,11 +46,11 @@ jobs:
           PY
       - name: Prepare glibc bundle for macOS link test
         run: |
-          uv run python compile_bundle.py /usr/aarch64-linux-gnu/lib/libc.so.6 build/glibc-prepared \
+          /tmp/machso-wheel-venv/bin/machso compile /usr/aarch64-linux-gnu/lib/libc.so.6 build/glibc-prepared \
             -L /usr/aarch64-linux-gnu/lib --experimental
       - name: Prepare x86-64 bundle for Intel Mac link test
         run: |
-          uv run python - <<'PY'
+          /tmp/machso-wheel-venv/bin/python -I - <<'PY'
           import subprocess
           from pathlib import Path
           from compile_bundle import prepare_bundle
@@ -83,6 +90,11 @@ jobs:
           PY
       - uses: actions/upload-artifact@v4
         with:
+          name: dist
+          path: dist
+          retention-days: 1
+      - uses: actions/upload-artifact@v4
+        with:
           name: glibc-prepared
           path: build/glibc-prepared
           retention-days: 1
@@ -102,6 +114,10 @@ jobs:
       - uses: astral-sh/setup-uv@v5
       - uses: actions/download-artifact@v4
         with:
+          name: dist
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
           name: glibc-prepared
           path: build/glibc-prepared
       - uses: actions/download-artifact@v4
@@ -110,14 +126,19 @@ jobs:
           path: build/x86-prepared
       - name: Run unit tests
         run: uv run --extra headers python -m unittest discover -s tests -p 'test_*.py' -v
+      - name: Install built wheel for CLI verification
+        run: |
+          uv venv /tmp/machso-wheel-venv
+          uv pip install --python /tmp/machso-wheel-venv/bin/python dist/*.whl
+          (cd /tmp && /tmp/machso-wheel-venv/bin/machso --version)
       - name: Link and sign prepared glibc dylib (arm64)
         run: |
-          uv run python link_bundle.py build/glibc-prepared build/glibc.dylib
-          uv run python sign_bundle.py build/glibc.dylib
+          /tmp/machso-wheel-venv/bin/machso link build/glibc-prepared build/glibc.dylib
+          /tmp/machso-wheel-venv/bin/machso sign build/glibc.dylib
       - name: Link and sign prepared x86-64 dylib (Intel Mac)
         run: |
-          uv run python link_bundle.py build/x86-prepared build/intel.dylib
-          uv run python sign_bundle.py build/intel.dylib
+          /tmp/machso-wheel-venv/bin/machso link build/x86-prepared build/intel.dylib
+          /tmp/machso-wheel-venv/bin/machso sign build/intel.dylib
           uv run python - <<'PY'
           from aot.macho import native_interface
           iface = native_interface('build/intel.dylib', 'root.so')

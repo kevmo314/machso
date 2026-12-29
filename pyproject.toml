@@ -1,6 +1,10 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
 [project]
 name = "machso"
-version = "0.1.0"
+version = "1.0.0"
 description = "Compile existing Linux ELF libraries into native macOS dylibs"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -11,5 +15,36 @@ dependencies = [
 [project.optional-dependencies]
 headers = ["libclang==18.1.1"]
 
-[tool.uv]
-package = false
+[project.urls]
+Homepage = "https://github.com/kevmo314/machso"
+Repository = "https://github.com/kevmo314/machso"
+Issues = "https://github.com/kevmo314/machso/issues"
+
+[project.scripts]
+machso = "aot.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = [
+    "aot",
+    "machso.py",
+    "compile_bundle.py",
+    "link_bundle.py",
+    "sign_bundle.py",
+    "inspect_native.py",
+    "inspect_headers.py",
+]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "/aot",
+    "/runtime",
+    "/tests",
+    "/machso.py",
+    "/compile_bundle.py",
+    "/link_bundle.py",
+    "/sign_bundle.py",
+    "/inspect_native.py",
+    "/inspect_headers.py",
+    "/README.md",
+    "/pyproject.toml",
+]

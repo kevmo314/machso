@@ -6,13 +6,13 @@ from aot.macho import native_interface
 from aot.native_abi import validate_signatures
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(argv=None, prog=None):
+    parser = argparse.ArgumentParser(prog=prog, description=__doc__)
     parser.add_argument('library')
     parser.add_argument('output')
     parser.add_argument('--soname', required=True)
     parser.add_argument('--signatures', help='JSON mapping of fixed scalar function signatures')
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     interface = native_interface(args.library, args.soname)
     if args.signatures:
         with open(args.signatures) as source:

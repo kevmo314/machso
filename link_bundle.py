@@ -134,12 +134,12 @@ def link_bundle(directory, output, native_libraries=()):
     return report
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(argv=None, prog=None):
+    parser = argparse.ArgumentParser(prog=prog, description=__doc__)
     parser.add_argument('directory', type=Path)
     parser.add_argument('output', type=Path)
     parser.add_argument('--native-library', type=Path, action='append', default=[])
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     try:
         link_bundle(args.directory, args.output, args.native_library)
     except (ValueError, OSError, KeyError, subprocess.CalledProcessError) as error:

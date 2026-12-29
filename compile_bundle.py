@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile ARM64 ELF dependencies into a portable native build directory."""
+"""Compile ARM64 or x86-64 ELF dependencies into a portable native build directory."""
 import argparse
 import json
 from pathlib import Path
@@ -38,14 +38,14 @@ def prepare_bundle(source, directory, library_paths=(), experimental=False, addi
     return report
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(argv=None, prog=None):
+    parser = argparse.ArgumentParser(prog=prog, description=__doc__)
     parser.add_argument('input', type=Path)
     parser.add_argument('output', type=Path, help='build directory, or JSON file with --plan-only')
     parser.add_argument('-L', '--library-path', type=Path, action='append', default=[])
     parser.add_argument('--plan-only', action='store_true')
     parser.add_argument('--experimental', action='store_true')
-    parser.add_argument('--ubuntu-cache', type=Path, help='acquire missing ARM64 libraries from signed Ubuntu Noble metadata')
+    parser.add_argument('--ubuntu-cache', type=Path, help='acquire missing libraries from signed Ubuntu Noble metadata')
     parser.add_argument('--ubuntu-keyring', type=Path, default=Path('/usr/share/keyrings/ubuntu-archive-keyring.gpg'))
     parser.add_argument('--native-provider', type=Path, action='append', default=[],
                         help='native provider interface manifest; repeatable')
@@ -53,7 +53,7 @@ def main():
                         help='header-derived scalar signatures for native-callable ELF exports')
     parser.add_argument('--include', type=Path, action='append', default=[],
                         help='additional ELF root, including a late-bound helper; repeatable')
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     try:
         provider = None
         if args.ubuntu_cache:

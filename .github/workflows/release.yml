@@ -1,0 +1,210 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-verify-linux:
+    name: Build distributions and verify on Linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v5
+      - name: Verify package version matches release tag
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          uv run python - <<'PY'
+          import os, tomllib
+          from pathlib import Path
+          from aot import __version__
+          data = tomllib.loads(Path('pyproject.toml').read_text())
+          pkg_version = data['project']['version']
+          assert pkg_version == __version__, f'pyproject.toml ({pkg_version}) != aot.__version__ ({__version__})'
+          if os.environ.get('REF_TYPE') == 'tag':
+              expected = f'v{pkg_version}'
+              actual = os.environ['REF_NAME']
+              assert actual == expected, f'tag {actual} does not match pyproject.toml version {expected}'
+          print(f'Verified version {pkg_version}')
+          PY
+      - name: Install toolchain and ARM64 sysroot
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            clang gpgv ubuntu-keyring gcc-aarch64-linux-gnu \
+            libc6-arm64-cross libgcc-s1-arm64-cross libstdc++6-arm64-cross g++-aarch64-linux-gnu
+      - name: Run full unit test suite
+        run: uv run --extra headers python -m unittest discover -s tests -p 'test_*.py' -v
+      - name: Build sdist and wheel
+        run: |
+          uv build --out-dir dist
+          (cd dist && sha256sum *.whl *.tar.gz > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+      - name: Smoke-test installed wheel outside repository
+        run: |
+          uv venv /tmp/machso-release-venv
+          uv pip install --python /tmp/machso-release-venv/bin/python dist/*.whl
+          (cd /tmp && /tmp/machso-release-venv/bin/machso --version)
+          /tmp/machso-release-venv/bin/machso compile /usr/aarch64-linux-gnu/lib/libc.so.6 build/glibc-prepared \
+            -L /usr/aarch64-linux-gnu/lib --experimental
+          /tmp/machso-release-venv/bin/python -I - <<'PY'
+          import subprocess
+          from pathlib import Path
+          from compile_bundle import prepare_bundle
+          root = Path('build/x86-src')
+          root.mkdir(parents=True, exist_ok=True)
+          (root/'leaf.c').write_text('''
+          __attribute__((aligned(32))) __thread int leaf_tls = 17;
+          static int impl_fast(int x) { return x + 100; }
+          static void *resolve_fn(void) { return impl_fast; }
+          int dispatched(int x) __attribute__((ifunc("resolve_fn")));
+          int leaf_value(void) { return leaf_tls; }
+          void __stack_chk_fail(void) { __builtin_trap(); }
+          ''')
+          (root/'root.c').write_text('''
+          extern int leaf_value(void);
+          extern int dispatched(int);
+          __thread int root_tls = 5;
+          static int init_flag = 0;
+          __attribute__((constructor)) static void on_init(void) { init_flag = 7; }
+          long raw_getpid(void) {
+              long ret;
+              __asm__ volatile("mov $39, %%eax; syscall" : "=a"(ret) :: "rcx", "r11", "memory");
+              return ret;
+          }
+          int protected_sum(int n) {
+              volatile char buf[32];
+              buf[0] = (char)n;
+              return buf[0] + leaf_value() + root_tls + dispatched(n) + init_flag;
+          }
+          ''')
+          subprocess.run(['gcc', '-shared', '-fPIC', '-nostdlib', '-O2', str(root/'leaf.c'),
+                          '-Wl,-soname,leaf.so', '-ftls-model=initial-exec', '-o', str(root/'leaf.so')], check=True)
+          subprocess.run(['gcc', '-shared', '-fPIC', '-nostdlib', '-O2', str(root/'root.c'),
+                          '-L'+str(root), '-l:leaf.so', '-fstack-protector-strong', '-ftls-model=initial-exec',
+                          '-o', str(root/'root.so')], check=True)
+          prepare_bundle(root/'root.so', Path('build/x86-prepared'), [root])
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-dist
+          path: dist
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-glibc-prepared
+          path: build/glibc-prepared
+          retention-days: 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-x86-prepared
+          path: build/x86-prepared
+          retention-days: 1
+
+  verify-macos:
+    name: Verify wheel and ARM64/x86-64 linking on macOS
+    needs: build-and-verify-linux
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-dist
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-glibc-prepared
+          path: build/glibc-prepared
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-x86-prepared
+          path: build/x86-prepared
+      - name: Run unit tests on macOS
+        run: uv run --extra headers python -m unittest discover -s tests -p 'test_*.py' -v
+      - name: Install wheel and verify ARM64 + x86-64 link and codesign
+        run: |
+          uv venv /tmp/machso-release-venv
+          uv pip install --python /tmp/machso-release-venv/bin/python dist/*.whl
+          (cd /tmp && /tmp/machso-release-venv/bin/machso --version)
+          /tmp/machso-release-venv/bin/machso link build/glibc-prepared build/glibc.dylib
+          /tmp/machso-release-venv/bin/machso sign build/glibc.dylib
+          /tmp/machso-release-venv/bin/machso link build/x86-prepared build/intel.dylib
+          /tmp/machso-release-venv/bin/machso sign build/intel.dylib
+      - name: Verify linked dylibs and Rosetta execution
+        run: |
+          /tmp/machso-release-venv/bin/python -I - <<'PY'
+          from pathlib import Path
+          import struct
+          from aot.macho import exports, load_commands, native_interface
+          data = Path('build/glibc.dylib').read_bytes()
+          _, _, _, names = exports(data)
+          assert '_malloc' in names and '_gnu_get_libc_version' in names, len(names)
+          assert not any(name.startswith('_g_') for name in names)
+          deps = []
+          for cmd, offset, _ in load_commands(data):
+              if cmd == 12:
+                  start = offset + struct.unpack_from('<I', data, offset + 8)[0]
+                  deps.append(data[start:data.index(0, start)].decode())
+          assert deps == ['/usr/lib/libSystem.B.dylib'], deps
+          iface = native_interface('build/intel.dylib', 'root.so')
+          assert iface['architecture'] == 'x86_64', iface
+          for name in ('protected_sum', 'raw_getpid', 'dispatched', 'leaf_value'):
+              assert name in iface['exports'], iface
+          assert set(iface['tls_exports']) == {'leaf_tls', 'root_tls'}, iface
+          print(f'Verified glibc.dylib ({len(names)} exports) and intel.dylib ({len(iface["exports"])} exports)')
+          PY
+          if arch -x86_64 /usr/bin/python3 -c 'import platform; assert platform.machine() == "x86_64"' 2>/dev/null; then
+            arch -x86_64 /usr/bin/python3 - <<'PY'
+          import ctypes, os
+          lib = ctypes.CDLL('./build/intel.dylib')
+          lib.protected_sum.argtypes = [ctypes.c_int]
+          lib.protected_sum.restype = ctypes.c_int
+          lib.raw_getpid.restype = ctypes.c_long
+          assert lib.protected_sum(5) == 5 + 17 + 5 + 105 + 7, lib.protected_sum(5)
+          assert lib.raw_getpid() == os.getpid(), (lib.raw_getpid(), os.getpid())
+          print('Executed intel.dylib live under Rosetta x86_64!')
+          PY
+          fi
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-and-verify-linux, verify-macos]
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-dist
+          path: dist
+      - name: Verify checksums
+        run: (cd dist && sha256sum -c SHA256SUMS.txt)
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          extra_args=()
+          if [[ "$TAG" == *-* ]]; then
+            extra_args+=(--prerelease)
+          fi
+          gh release create "$TAG" \
+            dist/*.whl dist/*.tar.gz dist/SHA256SUMS.txt \
+            --repo "$REPO" \
+            --title "$TAG" \
+            --generate-notes \
+            --verify-tag \
+            "${extra_args[@]}"
