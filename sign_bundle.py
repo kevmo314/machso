@@ -31,7 +31,7 @@ def main(argv=None, prog=None):
     try:
         sign_bundle(args.output, args.identity)
     except (ValueError, OSError, KeyError, subprocess.CalledProcessError) as error:
-        parser.exit(1, f'sign_bundle: {error}\n')
+        parser.exit(1, f'{parser.prog}: {error}\n')
 
 
 if __name__ == '__main__':

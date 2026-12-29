@@ -17,11 +17,12 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - uses: astral-sh/setup-uv@v5
-      - name: Verify package version matches release tag
+      - name: Verify lockfile and package version match release tag
         env:
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
         run: |
+          uv lock --check
           uv run python - <<'PY'
           import os, tomllib
           from pathlib import Path
@@ -174,12 +175,14 @@ jobs:
           assert lib.raw_getpid() == os.getpid(), (lib.raw_getpid(), os.getpid())
           print('Executed intel.dylib live under Rosetta x86_64!')
           PY
+          else
+            echo 'Rosetta x86_64 runtime not available on this runner; link & codesign verified.'
           fi
 
   publish-release:
     name: Publish GitHub Release
     needs: [build-and-verify-linux, verify-macos]
-    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -198,7 +201,7 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           extra_args=()
-          if [[ "$TAG" == *-* ]]; then
+          if python3 -c "import os, re, sys; stable_re = r'^v[0-9]+(\.[0-9]+)*(\.post[0-9]+)?$'; sys.exit(0 if re.fullmatch(stable_re, os.environ['TAG']) is None else 1)"; then
             extra_args+=(--prerelease)
           fi
           gh release create "$TAG" \

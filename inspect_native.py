@@ -13,14 +13,17 @@ def main(argv=None, prog=None):
     parser.add_argument('--soname', required=True)
     parser.add_argument('--signatures', help='JSON mapping of fixed scalar function signatures')
     args = parser.parse_args(argv)
-    interface = native_interface(args.library, args.soname)
-    if args.signatures:
-        with open(args.signatures) as source:
-            interface['signatures'] = json.load(source)
-        validate_signatures(interface)
-    with open(args.output, 'w') as output:
-        json.dump(interface, output, indent=2)
-        output.write('\n')
+    try:
+        interface = native_interface(args.library, args.soname)
+        if args.signatures:
+            with open(args.signatures) as source:
+                interface['signatures'] = json.load(source)
+            validate_signatures(interface)
+        with open(args.output, 'w') as output:
+            json.dump(interface, output, indent=2)
+            output.write('\n')
+    except (ValueError, OSError, KeyError, json.JSONDecodeError) as error:
+        parser.exit(1, f'{parser.prog}: {error}\n')
 
 
 if __name__ == '__main__':

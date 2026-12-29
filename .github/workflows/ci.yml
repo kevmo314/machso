@@ -22,6 +22,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             clang gpgv ubuntu-keyring gcc-aarch64-linux-gnu \
             libc6-arm64-cross libgcc-s1-arm64-cross libstdc++6-arm64-cross g++-aarch64-linux-gnu
+      - name: Verify lockfile is up to date
+        run: uv lock --check
       - name: Run unit tests
         run: uv run --extra headers python -m unittest discover -s tests -p 'test_*.py' -v
       - name: Build and smoke-test wheel package
@@ -124,6 +126,8 @@ jobs:
         with:
           name: x86-prepared
           path: build/x86-prepared
+      - name: Verify lockfile is up to date
+        run: uv lock --check
       - name: Run unit tests
         run: uv run --extra headers python -m unittest discover -s tests -p 'test_*.py' -v
       - name: Install built wheel for CLI verification

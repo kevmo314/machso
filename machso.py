@@ -432,7 +432,7 @@ def main(argv=None, prog=None):
             report = convert(args.input, args.output)
         print(json.dumps(report, indent=2))
     except (ValueError, OSError, struct.error, IndexError, StopIteration) as exc:
-        ap.exit(1, f'machso: {exc}\n')
+        ap.exit(1, f'{ap.prog}: {exc}\n')
 
 
 if __name__ == '__main__':

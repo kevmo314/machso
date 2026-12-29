@@ -76,7 +76,7 @@ def main(argv=None, prog=None):
             prepare_bundle(args.input, args.output, args.library_path, args.experimental,
                            args.include, args.native_provider, provider, args.export_interface)
     except (ValueError, OSError) as error:
-        parser.exit(1, f'compile_bundle: {error}\n')
+        parser.exit(1, f'{parser.prog}: {error}\n')
 
 
 if __name__ == '__main__':

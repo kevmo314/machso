@@ -34,6 +34,9 @@ uv run machso --version
 Optional header-based ABI signature extraction requires the `headers` extra:
 
 ```sh
+# From a wheel:
+pip install 'machso-1.0.0-py3-none-any.whl[headers]'
+# Or from a local checkout:
 uv sync --extra headers
 ```
 
@@ -55,7 +58,9 @@ machso sign build/library.dylib
 Standalone scripts (`compile_bundle.py`, `link_bundle.py`, `sign_bundle.py`,
 `inspect_native.py`, `inspect_headers.py`) remain available alongside the
 unified `machso` CLI (`machso compile`, `machso link`, `machso sign`,
-`machso inspect-native`, `machso inspect-headers`, `machso convert`).
+`machso inspect-native`, `machso inspect-headers`, `machso convert`). Note that
+legacy `machso convert` outputs reference `@loader_path/libelfcompat.dylib`,
+which must be built from `runtime/compat.c` in a source checkout or sdist.
 
 Use `--plan-only` to inspect the dependency graph without generating code. Add
 `--include helper.so` for libraries loaded dynamically; all roots share one
@@ -146,6 +151,7 @@ uv run --extra headers python -m unittest discover -s tests -p 'test_*.py' -v
 Some tests require `aarch64-linux-gnu-gcc` or an ARM64 glibc binary.
 
 Tagged releases (`v*`) are built, tested across Linux and macOS (including wheel
-installation, ARM64 glibc linking/signing, and x86-64 linking/signing/Rosetta
-execution), and published automatically with `.whl`, `.tar.gz`, and
-`SHA256SUMS.txt` assets via [`.github/workflows/release.yml`](.github/workflows/release.yml).
+installation, ARM64 glibc linking/signing, and x86-64 linking/signing plus
+Rosetta execution when available on the runner), and published automatically
+with `.whl`, `.tar.gz`, and `SHA256SUMS.txt` assets via
+[`.github/workflows/release.yml`](.github/workflows/release.yml).

@@ -46,9 +46,9 @@ def main(argv=None, prog=None):
         validate_signatures(interface)
         args.output.write_text(json.dumps(interface, indent=2)+'\n')
     except (ValueError, OSError, KeyError, subprocess.CalledProcessError) as error:
-        parser.exit(1, f'inspect_headers: {error}\n')
+        parser.exit(1, f'{parser.prog}: {error}\n')
     except ImportError as error:
-        parser.exit(1, f'inspect_headers: {error}; run with uv --extra headers\n')
+        parser.exit(1, f'{parser.prog}: {error}; run with uv --extra headers\n')
     print(f"Read {len(report['signatures'])} scalar signatures; "
           f"{len(report['unsupported'])} unsupported; {len(report['missing_declarations'])} undeclared exports.")
 

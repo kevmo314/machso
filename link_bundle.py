@@ -143,7 +143,7 @@ def main(argv=None, prog=None):
     try:
         link_bundle(args.directory, args.output, args.native_library)
     except (ValueError, OSError, KeyError, subprocess.CalledProcessError) as error:
-        parser.exit(1, f'link_bundle: {error}\n')
+        parser.exit(1, f'{parser.prog}: {error}\n')
 
 
 if __name__ == '__main__':

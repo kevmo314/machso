@@ -1,8 +1,10 @@
 import contextlib
 import io
 import json
+import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -74,7 +76,24 @@ class TestCliAndPackaging(unittest.TestCase):
             self.assertEqual(ctx.exception.code, 0, cmd)
             self.assertIn(f'usage: machso {cmd}', out.getvalue())
 
-    @unittest.skipUnless(shutil.which('gcc'), 'gcc is required')
+    def test_cli_error_reporting_for_missing_inputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                with self.assertRaises(SystemExit) as ctx:
+                    cli_main(['compile', str(ROOT / 'tests/libtest.x86_64.so'), str(Path(tmp) / 'plan.json'), '--plan-only'])
+            self.assertEqual(ctx.exception.code, 1)
+            self.assertIn('machso compile:', err.getvalue())
+            self.assertIn('libc.so.6', err.getvalue())
+
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                with self.assertRaises(SystemExit) as ctx:
+                    cli_main(['inspect-native', str(Path(tmp) / 'missing.dylib'), str(Path(tmp) / 'out.json'), '--soname', 'libfoo.so'])
+            self.assertEqual(ctx.exception.code, 1)
+            self.assertIn('machso inspect-native:', err.getvalue())
+
+    @unittest.skipUnless(sys.platform.startswith('linux') and shutil.which('gcc'), 'Linux gcc is required')
     def test_cli_compile_plan_only_end_to_end(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -93,6 +112,16 @@ class TestCliAndPackaging(unittest.TestCase):
             self.assertEqual(report['schema'], 1)
             self.assertIn('add_one', report['exports'])
             self.assertEqual(report['missing_required'], [])
+
+    def test_release_workflow_prerelease_pattern(self):
+        workflow = (ROOT / '.github/workflows/release.yml').read_text()
+        match = re.search(r"stable_re = r'([^']+)'", workflow)
+        self.assertIsNotNone(match, 'expected stable_re in release.yml')
+        pattern = re.compile(match.group(1))
+        for stable in ('v1.0.0', 'v1.2.3', 'v2.0', 'v1.0.0.post1'):
+            self.assertIsNotNone(pattern.fullmatch(stable), stable)
+        for prerelease in ('v1.0.0-rc1', 'v1.0.0-alpha.1', 'v1.1.0rc1', 'v1.1.0a1', 'v1.1.0b2', 'v1.1.0.dev0'):
+            self.assertIsNone(pattern.fullmatch(prerelease), prerelease)
 
 
 if __name__ == '__main__':
