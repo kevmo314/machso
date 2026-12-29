@@ -28,7 +28,7 @@ unsigned char aot_import__rtld_global[0x10000];
 char **aot_import__dl_argv;
 int aot_import___libc_enable_secure;
 void *aot_import___libc_stack_end;
-ptrdiff_t aot_import___rseq_offset;
+ptrdiff_t aot_import___rseq_offset = -0xf00;
 unsigned int aot_import___rseq_size;
 unsigned int aot_import___rseq_flags;
 static uintptr_t auxiliary[] = {6, 16384, 16, 0, 26, 0, 0, 0};
@@ -48,8 +48,11 @@ void *aot_thread_pointer(void) {
             __atomic_store_n(&g___libc_single_threaded,0,__ATOMIC_RELAXED);
         }
         /* The pthread descriptor precedes TP; tid sits at TP - AOT_TID_OFFSET.
-         * Recursive mutexes require a nonzero thread ID. */
+         * Recursive mutexes require a nonzero thread ID. Mark rseq cpu_id as
+         * uninitialized (-1) in unused pre-TCB space (clear of x18 at -0x1000
+         * and struct pthread above -0x800) so glibc takes its fallback path. */
         *(uint32_t *)(tp-AOT_TID_OFFSET)=(uint32_t)(tid & 0x3fffffff);
+        *(int32_t *)(tp-0xf00+4)=-1;
         /* The original glibc initializer fills its own ctype TLS slots. */
         g___ctype_init();
     }

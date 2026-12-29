@@ -131,5 +131,5 @@ def emit_native(directory, manifest, tunables=None, core_initializers=None, tid_
     manifest['dynamic_syscall_lowering'] = 'native compiled dispatch; unsupported numbers return ENOSYS'
     manifest['unsupported_loader_imports'] = ['_dl_signal_error','_dl_signal_exception','_dl_audit_symbind_alt',
                                              '_dl_deallocate_tls','_dl_allocate_tls','_dl_allocate_tls_init',
-                                             '_dl_rtld_di_serinfo','__nptl_change_stack_perm']
+                                             '_dl_rtld_di_serinfo','__nptl_change_stack_perm','_dl_fatal_printf']
     return manifest

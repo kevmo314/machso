@@ -33,6 +33,8 @@ def scan(elf):
     # complete native instruction array before yielding Python objects. Use
     # detailed operands only for the platform registers that need lowering.
     platform_register = re.compile(r"\b[wx](?:8|18)\b")
+    x8_register = re.compile(r"\b[wx]8\b")
+    x18_register = re.compile(r"\b[wx]18\b")
     def instructions():
         for address, data in sections:
             for offset in range(0, len(data), 0x4000):
@@ -68,15 +70,23 @@ def scan(elf):
             sites.append({'address': address, 'kind': 'syscall', 'number': number})
         if ins is not None and ins.id:
             reads, writes = ins.regs_access()
-            if any(ins.reg_name(r) in ('x8', 'w8') for r in writes):
+            read_names = [ins.reg_name(r) for r in reads]
+            write_names = [ins.reg_name(r) for r in writes]
+            if any(name in ('x8', 'w8') for name in write_names):
                 number = ins.operands[1].imm if mnemonic == 'mov' and ins.operands[1].type == ARM64_OP_IMM else None
-            if any(ins.reg_name(r) in ('x18', 'w18') for bank in (reads, writes) for r in bank):
-                writes_names = [ins.reg_name(r) for r in writes]
+            elif x8_register.search(operands) and not any(name in ('x8', 'w8') for name in read_names):
+                number = None
+            has_x18 = any(name in ('x18', 'w18') for name in read_names + write_names)
+            if has_x18:
                 record = {'address': address, 'kind': 'x18', 'instruction': mnemonic+' '+operands,
-                          'writes': writes_names}
+                          'writes': write_names}
                 x18.append(record)
                 if not is_tls:
                     sites.append(record)
+            elif x18_register.search(operands) and not is_tls:
+                raise ValueError(f'unsupported x18 instruction without register metadata at {address:#x}: {mnemonic} {operands}')
+        elif x18_register.search(operands) and not is_tls:
+            raise ValueError(f'unsupported x18 instruction without register metadata at {address:#x}: {mnemonic} {operands}')
         if (mnemonic == 'b' or mnemonic.startswith(('b.', 'bl', 'br')) or
                 mnemonic in ('bti', 'ret', 'retaa', 'retab', 'eret', 'cbz', 'cbnz', 'tbz', 'tbnz')):
             number = None
@@ -150,8 +160,10 @@ def lower_x18(site):
         return lines, {destination}
     if any(r in ('sp', 'wsp') for r in site['writes']) or re.search(r'\bwsp\b', instruction):
         raise ValueError(f'unsupported x18 instruction using/modifying sp/wsp at {address:#x}: {instruction}')
-    if (mnemonic in ('ldr', 'ldrsw', 'prfm') and '[' not in instruction) or mnemonic.startswith((
-            'swp', 'cas', 'ldadd', 'ldclr', 'ldeor', 'ldset', 'ldsmax', 'ldsmin', 'ldumax', 'ldumin')):
+    if (mnemonic in ('ldr', 'ldrsw', 'prfm', 'retaa', 'retab') and '[' not in instruction) or mnemonic.startswith((
+            'swp', 'cas', 'ldadd', 'ldclr', 'ldeor', 'ldset', 'ldsmax', 'ldsmin', 'ldumax', 'ldumin',
+            'stadd', 'stclr', 'steor', 'stset', 'stsmax', 'stsmin', 'stumax', 'stumin',
+            'braa', 'brab', 'blraa', 'blrab')):
         raise ValueError(f'unsupported x18 instruction at {address:#x}: {instruction}')
     targets = set()
     if mnemonic == 'adr':

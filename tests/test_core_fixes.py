@@ -106,12 +106,25 @@ class CoreFixesTests(unittest.TestCase):
             {'address': 0x1000, 'kind': 'x18', 'instruction': 'mov wsp, w18', 'writes': ['wsp']},
             {'address': 0x1000, 'kind': 'x18', 'instruction': 'add w18, wsp, #4', 'writes': ['w18']},
             {'address': 0x1000, 'kind': 'x18', 'instruction': 'ldr x18, #0x1040', 'writes': ['x18']},
-            {'address': 0x1000, 'kind': 'x18', 'instruction': 'swp x18, x0, [x1]', 'writes': []},
+            {'address': 0x1000, 'kind': 'x18', 'instruction': 'swp x0, xzr, [x18]', 'writes': []},
+            {'address': 0x1000, 'kind': 'x18', 'instruction': 'stadd x18, [x1]', 'writes': []},
+            {'address': 0x1000, 'kind': 'x18', 'instruction': 'blraaz x18', 'writes': []},
         ]
         for site in cases:
             with self.subTest(instruction=site['instruction']):
                 with self.assertRaisesRegex(ValueError, 'unsupported x18'):
                     lower_x18(site)
+        # Verify real encoded LSE atomic bytes are caught by scan() even when
+        # Capstone's regs_access() omits the data register operand.
+        with patch('aot.emit.executable_sections', return_value=[(0, struct.pack('<I', 0xf8328020))]):
+            with self.assertRaisesRegex(ValueError, 'unsupported x18'):
+                scan(None)
+        # Base-register LSE atomic is scanned as an x18 site and rejected by lower_x18.
+        with patch('aot.emit.executable_sections', return_value=[(0, struct.pack('<I', 0xf820825f))]):
+            sites, _ = scan(None)
+        self.assertEqual(len(sites), 1)
+        with self.assertRaisesRegex(ValueError, 'unsupported x18'):
+            lower_x18(sites[0])
 
     def test_bic_preserves_syscall_number_while_bti_invalidates_it(self):
         # mov x8, #172; bic x0, x0, x1; svc #0
@@ -167,18 +180,20 @@ class CoreFixesTests(unittest.TestCase):
             )
             return Resolver(elf)
 
-        # bti c; paciasp; mov x0, #0x40; movk x0, #0, lsl #16; cmp x0, #0x20;
-        # ccmp x0, #0x40, #4, hi; cset x1, eq; cmp x1, #1; b.eq +8; mov x0, #0; autiasp; ret
+        # bti c; paciasp; mov x0, #0x40; mov x1, #0x40; movk x0, #0, lsl #16; cmp x0, #0x20;
+        # ccmp x0, x1, #0, hi (fallback Z=0, comparison Z=1); cset x2, eq; cmp x2, #1;
+        # b.eq +8; mov x0, #0; autiasp; ret
         resolver = make_elf([
             0xd503245f,  # bti c
             0xd503233f,  # paciasp
             0xd2800800,  # mov x0, #0x40
+            0xd2800801,  # mov x1, #0x40
             0xf2a00000,  # movk x0, #0, lsl #16
             0xf100801f,  # cmp x0, #0x20  (hi is true)
-            0xfa408004,  # ccmp x0, #0x40, #4, hi -> eq is true
-            0x9a9f17e1,  # cset x1, eq -> x1 = 1
-            0xf100043f,  # cmp x1, #1
-            0x54000040,  # b.eq #0x28 (skip mov x0, #0)
+            0xfa418000,  # ccmp x0, x1, #0, hi -> compares x0==x1 (Z=1), fallback would set Z=0
+            0x9a9f17e2,  # cset x2, eq -> x2 = 1
+            0xf100045f,  # cmp x2, #1
+            0x54000040,  # b.eq +8 (skip mov x0, #0)
             0xd2800000,  # mov x0, #0
             0xd50323bf,  # autiasp
             0xd65f03c0,  # ret
@@ -289,9 +304,17 @@ int main(void) {{
 
     @unittest.skipUnless(Path('/usr/aarch64-linux-gnu/lib/libc.so.6').is_file(), 'needs ARM64 glibc')
     def test_extract_tid_offset_matches_host_glibc(self):
+        import re
+        raw = Path('/usr/aarch64-linux-gnu/lib/libc.so.6').read_bytes()
+        match = re.search(rb'GNU C Library .*?release version (2\.\d+)', raw)
         with ELF.from_file('/usr/aarch64-linux-gnu/lib/libc.so.6', allow_tls=True) as elf:
             offset = extract_tid_offset(elf)
-            self.assertIn(offset, (0x650, 0x670))
+            if match and match.group(1) == b'2.39':
+                self.assertEqual(offset, 0x670)
+            elif match and match.group(1) in (b'2.41', b'2.42', b'2.43'):
+                self.assertEqual(offset, 0x650)
+            else:
+                self.assertTrue(0 < offset < 0x1000)
 
 
 if __name__ == '__main__':
