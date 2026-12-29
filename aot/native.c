@@ -1,13 +1,19 @@
 /* Native code linked into the AOT product. No ELF loader or separate runtime. */
 #include <stdint.h>
 #include <stddef.h>
+#include <stdio.h>
+#include <string.h>
+#include <limits.h>
 #include <unistd.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <sched.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/uio.h>
 #include <sys/time.h>
+#include <sys/utsname.h>
 #include <time.h>
 #include <pthread.h>
 #include <stdlib.h>
@@ -138,6 +144,182 @@ static long aot_openat(long dir, long path, long flags, long mode) {
     if (native < 0) return -22;
     return aot_result(openat(dir == -100 ? AT_FDCWD : (int)dir, (const char *)path, native, (unsigned)mode));
 }
+static long aot_getcwd(long buffer, long size) {
+    if (!buffer) return -14;
+    if (size <= 0) return -22;
+    if (!getcwd((char *)buffer, (size_t)size)) return -aot_linux_errno(errno);
+    return (long)(strlen((const char *)buffer) + 1);
+}
+static long aot_dup3(long oldfd, long newfd, long flags) {
+    if (oldfd == newfd || (flags & ~02000000L)) return -22;
+    int fd = dup2((int)oldfd, (int)newfd);
+    if (fd == -1) return -aot_linux_errno(errno);
+    if (flags & 02000000L) {
+        if (fcntl(fd, F_SETFD, FD_CLOEXEC) == -1) return -aot_linux_errno(errno);
+    }
+    return fd;
+}
+static long aot_fcntl(long fd, long cmd, long arg) {
+    switch (cmd) {
+        case 0: return aot_result(fcntl((int)fd, F_DUPFD, (int)arg));
+        case 1: return aot_result(fcntl((int)fd, F_GETFD));
+        case 2: return aot_result(fcntl((int)fd, F_SETFD, (int)arg));
+        case 3: {
+            int native = fcntl((int)fd, F_GETFL);
+            if (native == -1) return -aot_linux_errno(errno);
+            int linux_flags = native & O_ACCMODE;
+            if (native & O_APPEND) linux_flags |= 02000;
+            if (native & O_NONBLOCK) linux_flags |= 04000;
+            return linux_flags;
+        }
+        case 4: {
+            int cur = fcntl((int)fd, F_GETFL);
+            if (cur == -1) return -aot_linux_errno(errno);
+            int next = cur & ~(O_APPEND | O_NONBLOCK);
+            if (arg & 02000) next |= O_APPEND;
+            if (arg & 04000) next |= O_NONBLOCK;
+            return aot_result(fcntl((int)fd, F_SETFL, next));
+        }
+        case 1030: return aot_result(fcntl((int)fd, F_DUPFD_CLOEXEC, (int)arg));
+        default: return -38;
+    }
+}
+static long aot_pipe2(long fds_ptr, long flags) {
+    if (!fds_ptr) return -14;
+    if (flags & ~(02000000L | 04000L)) return -22;
+    int fds[2];
+    if (pipe(fds) == -1) return -aot_linux_errno(errno);
+    for (int i = 0; i < 2; i++) {
+        if ((flags & 02000000L) && fcntl(fds[i], F_SETFD, FD_CLOEXEC) == -1) {
+            int err = errno;
+            close(fds[0]); close(fds[1]);
+            return -aot_linux_errno(err);
+        }
+        if (flags & 04000L) {
+            int fl = fcntl(fds[i], F_GETFL);
+            if (fl == -1 || fcntl(fds[i], F_SETFL, fl | O_NONBLOCK) == -1) {
+                int err = errno;
+                close(fds[0]); close(fds[1]);
+                return -aot_linux_errno(err);
+            }
+        }
+    }
+    ((int *)fds_ptr)[0] = fds[0];
+    ((int *)fds_ptr)[1] = fds[1];
+    return 0;
+}
+struct linux_stat {
+    uint64_t st_dev;
+    uint64_t st_ino;
+    uint32_t st_mode;
+    uint32_t st_nlink;
+    uint32_t st_uid;
+    uint32_t st_gid;
+    uint64_t st_rdev;
+    uint64_t pad1;
+    int64_t  st_size;
+    int32_t  st_blksize;
+    int32_t  pad2;
+    int64_t  st_blocks;
+    int64_t  st_atime_s;
+    int64_t  st_atime_ns;
+    int64_t  st_mtime_s;
+    int64_t  st_mtime_ns;
+    int64_t  st_ctime_s;
+    int64_t  st_ctime_ns;
+    uint32_t pad3[2];
+};
+_Static_assert(sizeof(struct linux_stat) == 128, "AArch64 struct stat must be 128 bytes");
+static void aot_fill_linux_stat(struct linux_stat *dst, const struct stat *src) {
+    memset(dst, 0, sizeof(*dst));
+    dst->st_dev = (uint64_t)src->st_dev;
+    dst->st_ino = (uint64_t)src->st_ino;
+    dst->st_mode = (uint32_t)src->st_mode;
+    dst->st_nlink = (uint32_t)src->st_nlink;
+    dst->st_uid = (uint32_t)src->st_uid;
+    dst->st_gid = (uint32_t)src->st_gid;
+    dst->st_rdev = (uint64_t)src->st_rdev;
+    dst->st_size = (int64_t)src->st_size;
+    dst->st_blksize = (int32_t)src->st_blksize;
+    dst->st_blocks = (int64_t)src->st_blocks;
+#ifdef __APPLE__
+    dst->st_atime_s = src->st_atimespec.tv_sec;
+    dst->st_atime_ns = src->st_atimespec.tv_nsec;
+    dst->st_mtime_s = src->st_mtimespec.tv_sec;
+    dst->st_mtime_ns = src->st_mtimespec.tv_nsec;
+    dst->st_ctime_s = src->st_ctimespec.tv_sec;
+    dst->st_ctime_ns = src->st_ctimespec.tv_nsec;
+#else
+    dst->st_atime_s = src->st_atim.tv_sec;
+    dst->st_atime_ns = src->st_atim.tv_nsec;
+    dst->st_mtime_s = src->st_mtim.tv_sec;
+    dst->st_mtime_ns = src->st_mtim.tv_nsec;
+    dst->st_ctime_s = src->st_ctim.tv_sec;
+    dst->st_ctime_ns = src->st_ctim.tv_nsec;
+#endif
+}
+static long aot_fstat(long fd, long out) {
+    if (!out) return -14;
+    struct stat st;
+    if (fstat((int)fd, &st) == -1) return -aot_linux_errno(errno);
+    aot_fill_linux_stat((struct linux_stat *)out, &st);
+    return 0;
+}
+static long aot_newfstatat(long dir, long path, long out, long flags) {
+    if (!path || !out) return -14;
+    if (flags & ~(0x100L | 0x1000L)) return -22;
+    struct stat st;
+    int rc;
+    if ((flags & 0x1000L) && *(const char *)path == '\0') {
+        rc = fstat((int)dir, &st);
+    } else {
+        int native_flags = (flags & 0x100L) ? AT_SYMLINK_NOFOLLOW : 0;
+        rc = fstatat(dir == -100 ? AT_FDCWD : (int)dir, (const char *)path, &st, native_flags);
+    }
+    if (rc == -1) return -aot_linux_errno(errno);
+    aot_fill_linux_stat((struct linux_stat *)out, &st);
+    return 0;
+}
+static long aot_faccessat(long dir, long path, long mode, long flags) {
+    if (!path) return -14;
+    if (flags & ~(0x100L | 0x200L)) return -22;
+    int native_flags = 0;
+    if (flags & 0x100L) native_flags |= AT_SYMLINK_NOFOLLOW;
+    if (flags & 0x200L) native_flags |= AT_EACCESS;
+    return aot_result(faccessat(dir == -100 ? AT_FDCWD : (int)dir, (const char *)path, (int)mode, native_flags));
+}
+static long aot_unlinkat(long dir, long path, long flags) {
+    if (!path) return -14;
+    if (flags & ~0x200L) return -22;
+    return aot_result(unlinkat(dir == -100 ? AT_FDCWD : (int)dir, (const char *)path,
+                               (flags & 0x200L) ? AT_REMOVEDIR : 0));
+}
+static long aot_renameat2(long olddir, long oldpath, long newdir, long newpath, long flags) {
+    if (!oldpath || !newpath) return -14;
+    if (flags) return -38;
+    return aot_result(renameat(olddir == -100 ? AT_FDCWD : (int)olddir, (const char *)oldpath,
+                               newdir == -100 ? AT_FDCWD : (int)newdir, (const char *)newpath));
+}
+static void aot_copy_cstr(char *dst, size_t capacity, const char *src) {
+    size_t len = strnlen(src, capacity - 1);
+    memcpy(dst, src, len);
+    dst[len] = '\0';
+}
+static long aot_uname(long out) {
+    if (!out) return -14;
+    struct utsname host;
+    if (uname(&host) == -1) return -aot_linux_errno(errno);
+    struct linux_utsname {
+        char sysname[65], nodename[65], release[65], version[65], machine[65], domainname[65];
+    } *dst = (void *)out;
+    memset(dst, 0, sizeof(*dst));
+    aot_copy_cstr(dst->sysname, sizeof(dst->sysname), host.sysname);
+    aot_copy_cstr(dst->nodename, sizeof(dst->nodename), host.nodename);
+    aot_copy_cstr(dst->release, sizeof(dst->release), host.release);
+    aot_copy_cstr(dst->version, sizeof(dst->version), host.version);
+    aot_copy_cstr(dst->machine, sizeof(dst->machine), host.machine);
+    return 0;
+}
 static long aot_mmap(long address, long size, long protection, long flags, long fd, long offset) {
     const long supported = 3|0x10|0x20|0x800|0x1000|0x4000|0x8000|0x10000|0x20000;
     if ((flags & ~supported) || (protection & ~7L) || ((flags & 3) != 1 && (flags & 3) != 2)) return -22;
@@ -164,15 +346,74 @@ static long aot_brk(long requested) {
     return result;
 }
 struct linux_timespec { int64_t seconds, nanoseconds; };
+static int aot_clock_id(long id, clockid_t *out) {
+    switch (id) {
+        case 0: case 5: *out = CLOCK_REALTIME; return 0;
+        case 1: case 6: *out = CLOCK_MONOTONIC; return 0;
+        case 2: *out = CLOCK_PROCESS_CPUTIME_ID; return 0;
+        case 3: *out = CLOCK_THREAD_CPUTIME_ID; return 0;
+        case 4: *out = CLOCK_MONOTONIC_RAW; return 0;
+        default: return -22;
+    }
+}
 static long aot_clock_gettime(long id, long out) {
+    if (!out) return -14;
     clockid_t native;
-    switch (id) { case 0: case 5: native=CLOCK_REALTIME; break; case 1: case 6: native=CLOCK_MONOTONIC; break;
-        case 2: native=CLOCK_PROCESS_CPUTIME_ID; break; case 3: native=CLOCK_THREAD_CPUTIME_ID; break;
-        case 4: native=CLOCK_MONOTONIC_RAW; break; default: return -22; }
+    if (aot_clock_id(id, &native)) return -22;
     struct timespec ts;
-    if (clock_gettime(native,&ts)) return -aot_linux_errno(errno);
+    if (clock_gettime(native, &ts)) return -aot_linux_errno(errno);
     struct linux_timespec *result = (void *)out;
-    result->seconds=ts.tv_sec; result->nanoseconds=ts.tv_nsec;
+    result->seconds = ts.tv_sec;
+    result->nanoseconds = ts.tv_nsec;
+    return 0;
+}
+static long aot_clock_getres(long id, long out) {
+    clockid_t native;
+    if (aot_clock_id(id, &native)) return -22;
+    struct timespec ts;
+    if (clock_getres(native, &ts)) return -aot_linux_errno(errno);
+    if (out) {
+        struct linux_timespec *result = (void *)out;
+        result->seconds = ts.tv_sec;
+        result->nanoseconds = ts.tv_nsec;
+    }
+    return 0;
+}
+static long aot_nanosleep(long req_ptr, long rem_ptr) {
+    if (!req_ptr) return -14;
+    const struct linux_timespec *req_in = (const void *)req_ptr;
+    if (req_in->seconds < 0 || req_in->nanoseconds < 0 || req_in->nanoseconds >= 1000000000) return -22;
+    struct timespec req = {(time_t)req_in->seconds, (long)req_in->nanoseconds};
+    struct timespec rem = {0, 0};
+    if (nanosleep(&req, rem_ptr ? &rem : NULL) == -1) {
+        int err = errno;
+        if (err == EINTR && rem_ptr) {
+            struct linux_timespec *rem_out = (void *)rem_ptr;
+            rem_out->seconds = rem.tv_sec;
+            rem_out->nanoseconds = rem.tv_nsec;
+        }
+        return -aot_linux_errno(err);
+    }
+    return 0;
+}
+static long aot_clock_nanosleep(long id, long flags, long req_ptr, long rem_ptr) {
+    if (flags & ~1L) return -22;
+    clockid_t native;
+    if (id != 0 && id != 1) return -22;
+    if (aot_clock_id(id, &native)) return -22;
+    if (!req_ptr) return -14;
+    const struct linux_timespec *req_in = (const void *)req_ptr;
+    if (req_in->seconds < 0 || req_in->nanoseconds < 0 || req_in->nanoseconds >= 1000000000) return -22;
+    if (!(flags & 1L)) return aot_nanosleep(req_ptr, rem_ptr);
+    struct timespec now;
+    if (clock_gettime(native, &now) == -1) return -aot_linux_errno(errno);
+    if (req_in->seconds < now.tv_sec ||
+        (req_in->seconds == now.tv_sec && req_in->nanoseconds <= now.tv_nsec)) return 0;
+    struct timespec rem;
+    rem.tv_sec = (time_t)req_in->seconds - now.tv_sec;
+    rem.tv_nsec = (long)req_in->nanoseconds - now.tv_nsec;
+    if (rem.tv_nsec < 0) { --rem.tv_sec; rem.tv_nsec += 1000000000; }
+    if (nanosleep(&rem, NULL) == -1) return -aot_linux_errno(errno);
     return 0;
 }
 static long aot_prlimit(long pid, long resource, long newer, long older) {

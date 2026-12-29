@@ -26,6 +26,18 @@ def uleb(n):
 
 
 class ELF:
+    @staticmethod
+    def peek_machine(path):
+        """Read only the ELF64 header to verify ET_DYN and return e_machine."""
+        with Path(path).open('rb') as source:
+            header = source.read(20)
+        if len(header) < 20 or header[:7] != b'\x7fELF\x02\x01\x01':
+            raise ValueError('requires little-endian ELF64')
+        kind, machine = struct.unpack_from('<HH', header, 16)
+        if kind != 3:
+            raise ValueError('requires an ET_DYN shared object')
+        return machine
+
     @classmethod
     def from_file(cls, path, **options):
         # CUDA libraries contain large GPU blobs. Keep their input file-backed
@@ -79,18 +91,19 @@ class ELF:
             else:
                 count = start
         self.symbols = []
-        for i in range(count):
-            name, info, other, shndx, value, size = struct.unpack('<IBBHQQ', self.read(self.tag(6)+24*i, 24))
-            self.symbols.append(dict(name=self.string(name), info=info, other=other, shndx=shndx, value=value, size=size))
+        if count:
+            symtab = self.read(self.tag(6), count * 24)
+            for name, info, other, shndx, value, size in struct.iter_unpack('<IBBHQQ', symtab):
+                self.symbols.append(dict(name=self.string(name), info=info, other=other, shndx=shndx, value=value, size=size))
         self.relocs = []
         if self.tag(17):
             raise ValueError('REL relocations are unsupported')
         for addr, size in [(self.tag(7), self.tag(8)), (self.tag(23), self.tag(2))]:
             if size and ((addr == self.tag(23) and self.tag(20) != 7) or size % 24):
                 raise ValueError('requires RELA relocations')
-            for off in range(0, size, 24):
-                target, info, addend = struct.unpack('<QQq', self.read(addr+off, 24))
-                self.relocs.append((target, info & 0xffffffff, info >> 32, addend))
+            if size:
+                for target, info, addend in struct.iter_unpack('<QQq', self.read(addr, size)):
+                    self.relocs.append((target, info & 0xffffffff, info >> 32, addend))
         if self.tag(36):
             relr_size = self.tag(35)
             relr_ent = self.tag(37) or 8

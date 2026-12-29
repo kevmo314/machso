@@ -1,6 +1,8 @@
 """Emit a native object retaining original ELF code, with AOT platform lowering."""
+import array
 import json
 import struct
+import sys
 import re
 from pathlib import Path
 from capstone import Cs, CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN
@@ -29,68 +31,129 @@ def scan(elf):
     lite = Cs(CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN)
     lite.skipdata = True
     sections = executable_sections(elf)
-    # Decode in fixed instruction-aligned chunks: Capstone allocates its
-    # complete native instruction array before yielding Python objects. Use
-    # detailed operands only for the platform registers that need lowering.
-    platform_register = re.compile(r"\b[wx](?:8|18)\b")
     x8_register = re.compile(r"\b[wx]8\b")
     x18_register = re.compile(r"\b[wx]18\b")
-    def instructions():
-        for address, data in sections:
-            for offset in range(0, len(data), 0x4000):
-                chunk = data[offset:offset+0x4000]
-                for pc, size, mnemonic, operands in lite.disasm_lite(chunk, address+offset):
-                    detail = None
-                    if platform_register.search(operands):
-                        detail = next(cs.disasm(data[pc-address:pc-address+size], pc), None)
-                    yield pc, mnemonic, operands, detail
     targets = set()
-    for address, data in sections:
-        for offset, (word,) in enumerate(struct.iter_unpack('<I', data[:len(data)//4*4])):
-            if word & 0x7c000000 == 0x14000000:  # B / BL
-                immediate, bits = word & 0x3ffffff, 26
-            elif word & 0xff000010 == 0x54000000 or word & 0x7e000000 == 0x34000000:
-                immediate, bits = word >> 5 & 0x7ffff, 19  # B.cond / CBZ / CBNZ
-            elif word & 0x7e000000 == 0x36000000:
-                immediate, bits = word >> 5 & 0x3fff, 14  # TBZ / TBNZ
-            else:
+    tls_addrs = []
+    svc_addrs = []
+    x18_cands = []
+    sec_words = []
+    # Pre-filter fixed 32-bit AArch64 words in one pass so Capstone only decodes
+    # basic blocks preceding SVC instructions and instructions whose 5-bit
+    # register fields can reference x18/w18.
+    for sidx, (address, data) in enumerate(sections):
+        count = len(data) // 4
+        words = array.array('I')
+        words.frombytes(data[:count * 4])
+        if sys.byteorder != 'little':
+            words.byteswap()
+        sec_words.append((address, data, words))
+        for idx, word in enumerate(words):
+            pc = address + idx * 4
+            if (word & 0x7c000000) == 0x14000000:  # B / BL
+                imm = word & 0x3ffffff
+                targets.add(pc + ((imm ^ 0x2000000) - 0x2000000) * 4)
                 continue
-            displacement = (immediate ^ (1 << (bits-1))) - (1 << (bits-1))
-            targets.add(address+offset*4+displacement*4)
-    sites, x18 = [], []
-    number = None
-    for address, mnemonic, operands, ins in instructions():
-        if address in targets:
-            number = None
-        is_tls = mnemonic == 'mrs' and 'tpidr_el0' in operands
-        if is_tls:
-            register = operands.split(',')[0]
-            sites.append({'address': address, 'kind': 'tls', 'register': int(register[1:])})
-        elif mnemonic == 'svc':
-            sites.append({'address': address, 'kind': 'syscall', 'number': number})
-        if ins is not None and ins.id:
-            reads, writes = ins.regs_access()
-            read_names = [ins.reg_name(r) for r in reads]
-            write_names = [ins.reg_name(r) for r in writes]
-            if any(name in ('x8', 'w8') for name in write_names):
-                number = ins.operands[1].imm if mnemonic == 'mov' and ins.operands[1].type == ARM64_OP_IMM else None
-            elif x8_register.search(operands) and (
-                    not write_names or not any(name in ('x8', 'w8') for name in read_names)):
-                number = None
-            has_x18 = any(name in ('x18', 'w18') for name in read_names + write_names)
-            if has_x18:
-                record = {'address': address, 'kind': 'x18', 'instruction': mnemonic+' '+operands,
-                          'writes': write_names}
-                x18.append(record)
-                if not is_tls:
-                    sites.append(record)
-            elif x18_register.search(operands) and not is_tls:
-                raise ValueError(f'unsupported x18 instruction without register metadata at {address:#x}: {mnemonic} {operands}')
-        elif x18_register.search(operands) and not is_tls:
-            raise ValueError(f'unsupported x18 instruction without register metadata at {address:#x}: {mnemonic} {operands}')
-        if (mnemonic == 'b' or mnemonic.startswith(('b.', 'bl', 'br')) or
-                mnemonic in ('bti', 'ret', 'retaa', 'retab', 'eret', 'cbz', 'cbnz', 'tbz', 'tbnz')):
-            number = None
+            if (word & 0xff000010) == 0x54000000:  # B.cond
+                imm = (word >> 5) & 0x7ffff
+                targets.add(pc + ((imm ^ 0x40000) - 0x40000) * 4)
+                continue
+            if (word & 0x7e000000) == 0x34000000:  # CBZ / CBNZ
+                imm = (word >> 5) & 0x7ffff
+                targets.add(pc + ((imm ^ 0x40000) - 0x40000) * 4)
+                if (word & 31) == 18:
+                    x18_cands.append((sidx, idx, pc))
+                continue
+            if (word & 0x7e000000) == 0x36000000:  # TBZ / TBNZ
+                imm = (word >> 5) & 0x3fff
+                targets.add(pc + ((imm ^ 0x2000) - 0x2000) * 4)
+                if (word & 31) == 18:
+                    x18_cands.append((sidx, idx, pc))
+                continue
+            if (word & 0xffffffe0) == 0xd53bd040 and (word & 31) != 31:  # MRS Xt, tpidr_el0
+                reg = word & 31
+                tls_addrs.append((pc, reg))
+                if reg == 18:
+                    x18_cands.append((sidx, idx, pc))
+                continue
+            if (word & 0xffe0001f) == 0xd4000001:  # SVC #imm
+                svc_addrs.append((sidx, idx, pc))
+                continue
+            if ((word & 31) == 18 or ((word >> 5) & 31) == 18 or
+                    ((word >> 10) & 31) == 18 or ((word >> 16) & 31) == 18):
+                x18_cands.append((sidx, idx, pc))
+
+    def is_control_flow(word):
+        return ((word & 0x7c000000) == 0x14000000 or
+                (word & 0xff000010) == 0x54000000 or
+                (word & 0x7e000000) in (0x34000000, 0x36000000) or
+                (word & 0xfe000000) == 0xd6000000 or
+                (word & 0xffffff3f) == 0xd503241f)
+
+    site_map = {}
+    for pc, reg in tls_addrs:
+        site_map[pc] = {'address': pc, 'kind': 'tls', 'register': reg}
+
+    for sidx, idx, pc in svc_addrs:
+        address, data, words = sec_words[sidx]
+        if pc in targets:
+            site_map[pc] = {'address': pc, 'kind': 'syscall', 'number': None}
+            continue
+        start = idx
+        while start > 0:
+            prev = start - 1
+            if is_control_flow(words[prev]):
+                break
+            start = prev
+            if (address + start * 4) in targets:
+                break
+        number = None
+        for offset in range(start * 4, idx * 4, 0x4000):
+            chunk = data[offset:min(offset + 0x4000, idx * 4)]
+            for ip, size, mnemonic, operands in lite.disasm_lite(chunk, address + offset):
+                if (mnemonic == 'b' or mnemonic.startswith(('b.', 'bl', 'br')) or
+                        mnemonic in ('bti', 'ret', 'retaa', 'retab', 'eret', 'cbz', 'cbnz', 'tbz', 'tbnz')):
+                    number = None
+                elif '8' in operands and x8_register.search(operands):
+                    ins = next(cs.disasm(data[ip - address:ip - address + size], ip), None)
+                    if ins is not None and ins.id:
+                        reads, writes = ins.regs_access()
+                        read_names = [ins.reg_name(r) for r in reads]
+                        write_names = [ins.reg_name(r) for r in writes]
+                        if any(name in ('x8', 'w8') for name in write_names):
+                            number = ins.operands[1].imm if mnemonic == 'mov' and ins.operands[1].type == ARM64_OP_IMM else None
+                        elif not write_names or not any(name in ('x8', 'w8') for name in read_names):
+                            number = None
+        site_map[pc] = {'address': pc, 'kind': 'syscall', 'number': number}
+
+    x18 = []
+    for base_i in range(0, len(x18_cands), 4096):
+        batch = x18_cands[base_i:base_i + 4096]
+        buf = bytearray(len(batch) * 4)
+        for j, (sidx, idx, _) in enumerate(batch):
+            struct.pack_into('<I', buf, j * 4, sec_words[sidx][2][idx])
+        for pc_off, _, mnemonic, operands in lite.disasm_lite(bytes(buf), 0):
+            if '18' not in operands or not x18_register.search(operands):
+                continue
+            sidx, idx, pc = batch[pc_off // 4]
+            is_tls = mnemonic == 'mrs' and 'tpidr_el0' in operands
+            ins = next(cs.disasm(sec_words[sidx][1][idx * 4:idx * 4 + 4], pc), None)
+            if ins is not None and ins.id:
+                reads, writes = ins.regs_access()
+                read_names = [ins.reg_name(r) for r in reads]
+                write_names = [ins.reg_name(r) for r in writes]
+                if any(name in ('x18', 'w18') for name in read_names + write_names):
+                    record = {'address': pc, 'kind': 'x18', 'instruction': ins.mnemonic + ' ' + ins.op_str,
+                              'writes': write_names}
+                    x18.append(record)
+                    if not is_tls:
+                        site_map[pc] = record
+                elif not is_tls:
+                    raise ValueError(f'unsupported x18 instruction without register metadata at {pc:#x}: {mnemonic} {operands}')
+            elif not is_tls:
+                raise ValueError(f'unsupported x18 instruction without register metadata at {pc:#x}: {mnemonic} {operands}')
+
+    sites = [site_map[pc] for pc in sorted(site_map)]
     return sites, x18
 
 
@@ -423,7 +486,12 @@ def emit(source, directory, plan=None):
     tls_replacements = dict(tls_pointers)
     cursor = 0
     for event in sorted(set(tls_labels) | set(tls_replacements) | {len(template)}):
-        if event > cursor: output.append('.byte '+','.join(str(b) for b in template[cursor:event]))
+        if event > cursor:
+            span = template[cursor:event]
+            if not any(span):
+                output.append(f'.space {len(span)}')
+            else:
+                output.extend(literal_bytes(span))
         for name in tls_labels.get(event, []): output.append(f'Laot_tls_{name}:')
         cursor = event
         if event in tls_replacements:

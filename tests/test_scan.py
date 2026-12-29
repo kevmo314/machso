@@ -29,8 +29,10 @@ class ScanTests(unittest.TestCase):
         with patch('aot.emit.executable_sections', return_value=[(0, bytes(code))]), \
                 patch('aot.emit.Cs', side_effect=decoder):
             sites, unused = scan(None)
-        self.assertTrue(sizes)
-        self.assertLessEqual(max(sizes), 0x4000)
+        if not branch:
+            self.assertTrue(sizes)
+        if sizes:
+            self.assertLessEqual(max(sizes), 0x4000)
         return next(site for site in sites if site['kind'] == 'syscall')
 
     def test_register_state_crosses_decode_chunks(self):

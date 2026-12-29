@@ -22,6 +22,8 @@ class UbuntuDependencies:
         self.user_agent = user_agent
         self.hashes = None
         self.records = {}
+        self._contents_map = None
+        self._packages_by_component = {}
 
     def download(self, relative, digest=None):
         path = PurePosixPath(relative)
@@ -77,32 +79,48 @@ class UbuntuDependencies:
         return self.download('dists/noble/'+relative, self.hashes[relative])
 
     def package_for(self, name):
-        candidates = set()
-        paths = {'usr/lib/aarch64-linux-gnu/'+name, 'lib/aarch64-linux-gnu/'+name}
-        with gzip.open(self.index('Contents-arm64.gz'), 'rt') as contents:
-            for line in contents:
-                fields = line.rsplit(None, 1)
-                if len(fields) == 2 and fields[0] in paths:
-                    candidates.update(p.rsplit('/', 1)[-1] for p in fields[1].split(','))
+        if self._contents_map is None:
+            prefixes = ('usr/lib/aarch64-linux-gnu/', 'lib/aarch64-linux-gnu/')
+            mapping = {}
+            with gzip.open(self.index('Contents-arm64.gz'), 'rt') as contents:
+                for line in contents:
+                    if not line.startswith(prefixes):
+                        continue
+                    fields = line.rsplit(None, 1)
+                    if len(fields) != 2:
+                        continue
+                    soname = fields[0].rsplit('/', 1)[-1]
+                    if '/' in fields[0][len(prefixes[0]) if fields[0].startswith(prefixes[0]) else len(prefixes[1]):]:
+                        continue
+                    mapping.setdefault(soname, set()).update(
+                        p.rsplit('/', 1)[-1] for p in fields[1].split(','))
+            self._contents_map = mapping
+        candidates = self._contents_map.get(name, set())
         if len(candidates) != 1:
             raise ValueError(f'{name}: missing or ambiguous Ubuntu package providers: {sorted(candidates)}')
-        return candidates.pop()
+        return next(iter(candidates))
 
     def package_record(self, package):
         for component in ('main', 'universe', 'restricted', 'multiverse'):
-            with lzma.open(self.index(component+'/binary-arm64/Packages.xz'), 'rt') as index:
-                record = {}
-                # Also accept a final stanza without a trailing blank line.
-                for line in index:
-                    if not line.strip():
-                        if record.get('Package') == package:
-                            return record
-                        record = {}
-                    elif not line[0].isspace() and ':' in line:
-                        key, value = line.split(':', 1)
-                        record[key] = value.strip()
-                if record.get('Package') == package:
-                    return record
+            records = self._packages_by_component.get(component)
+            if records is None:
+                records = {}
+                with lzma.open(self.index(component+'/binary-arm64/Packages.xz'), 'rt') as index:
+                    record = {}
+                    # Also accept a final stanza without a trailing blank line.
+                    for line in index:
+                        if not line.strip():
+                            if 'Package' in record:
+                                records.setdefault(record['Package'], record)
+                            record = {}
+                        elif not line[0].isspace() and ':' in line:
+                            key, value = line.split(':', 1)
+                            record[key] = value.strip()
+                    if 'Package' in record:
+                        records.setdefault(record['Package'], record)
+                self._packages_by_component[component] = records
+            if package in records:
+                return records[package]
         raise ValueError(f'{package}: absent from ARM64 Ubuntu package indexes')
 
     def find(self, name, machine):
