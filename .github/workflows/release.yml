@@ -183,7 +183,7 @@ jobs:
           print(f'Verified glibc.dylib ({len(names)} exports), glibc-x86_64.dylib ({len(x86_names)} exports), and intel.dylib ({len(iface["exports"])} exports)')
           PY
           if arch -x86_64 /usr/bin/python3 -c 'import platform; assert platform.machine() == "x86_64"' 2>/dev/null; then
-            arch -x86_64 /usr/bin/python3 - <<'PY'
+            arch -x86_64 /usr/bin/python3 -u -X faulthandler - <<'PY'
           import ctypes, os
           lib = ctypes.CDLL('./build/intel.dylib')
           lib.protected_sum.argtypes = [ctypes.c_int]

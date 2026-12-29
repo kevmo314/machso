@@ -5,7 +5,8 @@ from pathlib import Path
 from machso import align
 from aot.graph import Graph, exported
 from aot.emit import emit, scan, save_frame, restore_frame, lower_x18, ELF_BASE
-from aot.lower import emit_native, extract_tid_offset, extract_rseq_offset, PROVIDED_LOADER_IMPORTS, X86_64_XSAVE_INIT_C
+from aot.lower import (emit_native, extract_tid_offset, extract_rseq_offset,
+                       extract_tls_static_offsets, PROVIDED_LOADER_IMPORTS, X86_64_XSAVE_INIT_C)
 
 
 @dataclass
@@ -293,10 +294,12 @@ class Bundle:
                 raise ValueError('glibc bootstrap requires its matching loader binary for tunable defaults')
             tid_offset = extract_tid_offset(self.core.elf)
             rseq_offset = extract_rseq_offset(self.core.elf)
+            tls_static_offsets = extract_tls_static_offsets(self.core.elf)
             report = emit_native(directory, report, extract(loader.elf),
                                  core_initializers=len(components[self.core.index]['initializers']),
                                  tid_offset=tid_offset, architecture=self.architecture,
-                                 tls_tp_offset=self.tls_tp_offset, rseq_offset=rseq_offset)
+                                 tls_tp_offset=self.tls_tp_offset, rseq_offset=rseq_offset,
+                                 tls_static_offsets=tls_static_offsets)
             report['tid_offset'] = tid_offset
             native = (directory/'native.c').read_text()
             # Generate static module access from the TLS plan, without a loader.

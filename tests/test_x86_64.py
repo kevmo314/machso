@@ -757,10 +757,16 @@ int main(void) {{
             self.assertGreater(len(report['loader_tunables']), 10)
             self.assertEqual(report['missing_required'], [])
             # Verify init_cacheinfo's non-zero 1 MiB threshold (.quad 0x100000)
-            # was persisted into the emitted image.S rather than left as zero in .bss.
+            # was persisted into the emitted image.S rather than left as zero in .bss,
+            # and no JUMP_SLOT import carries a spurious non-zero addend.
             mod_dir = report['native_build']['modules'][0]
             image_s = (Path(temporary) / 'glibc-x86-prepared' / mod_dir / 'image.S').read_text()
             self.assertIn('.quad 0x100000', image_s)
+            import re
+            self.assertIsNone(re.search(r'\.quad _aot_import_[A-Za-z0-9_]+[+-]\d+', image_s))
+            native_c = (Path(temporary) / 'glibc-x86-prepared' / 'native.c').read_text()
+            self.assertIn('g___libc_early_init(1);', native_c)
+            self.assertIn('#define AOT_TLS_STATIC_SIZE_OFFSET', native_c)
 
     def test_x86_64_call_absorption_tunable_shift_add_and_tid_rseq_bounds(self):
         import struct

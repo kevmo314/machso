@@ -174,6 +174,33 @@ static void aot_init_xsave(void) {
 '''
 
 
+def extract_tls_static_offsets(elf):
+    """Derive (_dl_tls_static_size, _dl_tls_static_align) offsets in _rtld_global_ro from __libc_early_init."""
+    if getattr(elf, 'machine', 183) != 62:
+        return None
+    sym = next((s for s in elf.symbols if s['name'] == '__libc_early_init' and s['shndx'] and not s['version_hidden']), None)
+    if sym is None:
+        return None
+    from capstone import Cs, CS_ARCH_X86, CS_MODE_64
+    from capstone.x86 import X86_OP_MEM, X86_OP_REG, X86_REG_RIP
+    cs = Cs(CS_ARCH_X86, CS_MODE_64)
+    cs.detail = True
+    insns = list(cs.disasm(elf.read(sym['value'], min(sym['size'] or 256, 256)), sym['value']))
+    loads = {}
+    for ins in insns:
+        ops = ins.operands
+        if (ins.mnemonic == 'mov' and len(ops) == 2 and ops[0].type == X86_OP_REG and ops[0].size == 8 and
+                ops[1].type == X86_OP_MEM and ops[1].mem.base != 0 and ops[1].mem.base != X86_REG_RIP and
+                ops[1].mem.index == 0 and 0x100 <= ops[1].mem.disp <= 0x1000):
+            loads[ops[0].reg] = (ops[1].mem.base, ops[1].mem.disp)
+        elif ins.mnemonic == 'div' and len(ops) == 1 and ops[0].type == X86_OP_REG and ops[0].reg in loads:
+            base, align_off = loads[ops[0].reg]
+            size_off = next((d for r, (b, d) in loads.items() if b == base and d == align_off - 8), None)
+            if size_off is not None:
+                return (size_off, align_off)
+    raise ValueError('unsupported x86-64 glibc __libc_early_init TLS static layout')
+
+
 def extract_rseq_offset(elf):
     """Return TP-relative rseq area offset on x86-64 (0xf00 for __rseq_offset imports, else from sched_getcpu)."""
     if getattr(elf, 'machine', 183) != 62:
@@ -259,7 +286,8 @@ def extract_tid_offset(elf):
 
 
 def emit_native(directory, manifest, tunables=None, core_initializers=None, tid_offset=0x670,
-                architecture='arm64', tls_tp_offset=0x1000, include_glibc=True, rseq_offset=0xf00):
+                architecture='arm64', tls_tp_offset=0x1000, include_glibc=True, rseq_offset=0xf00,
+                tls_static_offsets=None):
     ops = OPERATIONS_X86_64 if architecture == 'x86_64' else OPERATIONS
     arities = ARITIES_X86_64 if architecture == 'x86_64' else ARITIES
     template = Path(__file__).with_name('native.c').read_text()
@@ -268,6 +296,9 @@ def emit_native(directory, manifest, tunables=None, core_initializers=None, tid_
         f'#define AOT_TLS_TP_OFFSET {hex(tls_tp_offset)}',
         f'#define AOT_RSEQ_OFFSET {hex(rseq_offset)}',
     ]
+    if tls_static_offsets is not None:
+        defines.append(f'#define AOT_TLS_STATIC_SIZE_OFFSET {hex(tls_static_offsets[0])}')
+        defines.append(f'#define AOT_TLS_STATIC_ALIGN_OFFSET {hex(tls_static_offsets[1])}')
     if not include_glibc:
         defines.append('#define AOT_STANDALONE_RUNTIME 1')
     template = '\n'.join(defines) + '\n' + template

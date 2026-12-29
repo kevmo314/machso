@@ -206,7 +206,7 @@ def _known_entries(elf):
         elif kind in (1, 6, 7):  # R_X86_64_64, GLOB_DAT, JUMP_SLOT
             sym = elf.symbols[index]
             if sym['shndx']:
-                entries.add(sym['value'] + addend)
+                entries.add(sym['value'] + (addend if kind == 1 else 0))
     for tag in (12, 13):  # DT_INIT, DT_FINI
         val = elf.tag(tag)
         if val:
@@ -932,9 +932,10 @@ def emit_x86_64(source, directory, plan=None):
             value = addend
             labels.add(value)
             replacement = f'.quad Lelf_{value:x}'
-        elif kind in (1, 6, 7):  # R_X86_64_64, R_X86_64_GLOB_DAT, R_X86_64_JUMP_SLOT
+        elif kind in (1, 6, 7):  # R_X86_64_64 (S+A), R_X86_64_GLOB_DAT (S), R_X86_64_JUMP_SLOT (S)
+            eff_addend = addend if kind == 1 else 0
             if symbol['shndx']:
-                value = ifuncs.get(symbol['value'], symbol['value']) + addend
+                value = ifuncs.get(symbol['value'], symbol['value']) + eff_addend
                 labels.add(value)
                 replacement = f'.quad Lelf_{value:x}'
             else:
@@ -942,7 +943,7 @@ def emit_x86_64(source, directory, plan=None):
                 binding = plan.imports.get(index) if plan else '_aot_import_' + symbol['name']
                 if binding is None and symbol['info'] >> 4 != 2:
                     raise ValueError(f'unresolved required import {symbol["name"]}')
-                replacement = f'.quad {binding or 0}{addend:+d}' if addend else f'.quad {binding or 0}'
+                replacement = f'.quad {binding or 0}{eff_addend:+d}' if eff_addend else f'.quad {binding or 0}'
         elif kind == 16:  # R_X86_64_DTPMOD64
             replacement = f'.quad {plan.tls_modules.get(index, plan.module_id) if plan else 1}'
         elif kind == 17:  # R_X86_64_DTPOFF64

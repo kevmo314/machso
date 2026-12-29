@@ -26,6 +26,9 @@ struct tlv { void *(*address)(struct tlv *); uintptr_t key, offset; };
 extern struct tlv aot_tls_descriptor;
 #ifndef AOT_STANDALONE_RUNTIME
 extern void g___ctype_init(void);
+#ifdef __x86_64__
+extern void g___libc_early_init(int);
+#endif
 extern unsigned char g___libc_single_threaded;
 extern unsigned char g___environ[];
 #endif
@@ -140,6 +143,10 @@ __attribute__((constructor)) static void aot_initialize(void) {
     *(uint64_t *)(aot_import__rtld_global_ro+0x200) = 0x100000;
     *(uint64_t *)(aot_import__rtld_global_ro+0x208) = 0x100000;
     *(uint64_t *)(aot_import__rtld_global_ro+0x210) = 0x100000;
+#ifdef AOT_TLS_STATIC_SIZE_OFFSET
+    *(uint64_t *)(aot_import__rtld_global_ro+AOT_TLS_STATIC_SIZE_OFFSET) = 0x1000;
+    *(uint64_t *)(aot_import__rtld_global_ro+AOT_TLS_STATIC_ALIGN_OFFSET) = 64;
+#endif
 #else
     *(uintptr_t *)(aot_import__rtld_global_ro+24) = 16384;
 #endif
@@ -151,6 +158,9 @@ __attribute__((constructor)) static void aot_initialize(void) {
     g___libc_single_threaded = 1;
 #endif
     aot_thread_pointer();
+#if defined(__x86_64__) && !defined(AOT_STANDALONE_RUNTIME) && defined(AOT_TLS_STATIC_SIZE_OFFSET)
+    g___libc_early_init(1);
+#endif
     int argc = *_NSGetArgc();
     char **argv = *_NSGetArgv(), **env = *_NSGetEnviron();
     (void)argc; (void)argv; (void)env;

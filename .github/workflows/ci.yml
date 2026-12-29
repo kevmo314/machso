@@ -190,7 +190,7 @@ jobs:
       - name: Execute linked x86-64 dylibs under Rosetta if available
         run: |
           if arch -x86_64 /usr/bin/python3 -c 'import platform; assert platform.machine() == "x86_64"' 2>/dev/null; then
-            arch -x86_64 /usr/bin/python3 - <<'PY'
+            arch -x86_64 /usr/bin/python3 -u -X faulthandler - <<'PY'
           import ctypes, os
           lib = ctypes.CDLL('./build/intel.dylib')
           lib.protected_sum.argtypes = [ctypes.c_int]
@@ -198,7 +198,7 @@ jobs:
           lib.raw_getpid.restype = ctypes.c_long
           assert lib.protected_sum(5) == 5 + 17 + 5 + 105 + 7, lib.protected_sum(5)
           assert lib.raw_getpid() == os.getpid(), (lib.raw_getpid(), os.getpid())
-          print('Executed build/intel.dylib live under Rosetta x86_64!')
+          print('Executed build/intel.dylib live under Rosetta x86_64!', flush=True)
 
           libc = ctypes.CDLL('./build/glibc-x86_64.dylib')
           libc.gnu_get_libc_version.restype = ctypes.c_char_p
@@ -234,7 +234,7 @@ jobs:
           libc.free(ptr)
           assert libc.getpid() == os.getpid()
           assert libc.pthread_self() != 0
-          print(f'Executed build/glibc-x86_64.dylib live under Rosetta x86_64 (glibc {ver}, incl. memcpy/memmove/memset up to 1 MiB)!')
+          print(f'Executed build/glibc-x86_64.dylib live under Rosetta x86_64 (glibc {ver}, incl. memcpy/memmove/memset up to 1 MiB)!', flush=True)
           PY
           else
             echo 'Rosetta x86_64 runtime not available on this runner; link & codesign verified.'
