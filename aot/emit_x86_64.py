@@ -1,4 +1,5 @@
 """Emit a native x86-64 Mach-O object retaining original ELF code, with AOT platform lowering."""
+import bisect
 import json
 import re
 import struct
@@ -198,12 +199,46 @@ def _known_entries(elf):
     return entries
 
 
+def _recover_jump_table_targets(elf, insns, exec_ranges):
+    """Recover PIC jump-table destinations (lea base,[rip+table]; ...; jmp reg) in executable sections."""
+    if elf is None:
+        return set()
+    ro_ranges = [(p[3], p[3] + p[5]) for p in getattr(elf, 'loads', ()) if (p[1] & 4) and not (p[1] & 2)]
+    recovered = set()
+    for idx, ins in enumerate(insns):
+        if _base_mnemonic(ins.mnemonic) != 'jmp' or not ins.id:
+            continue
+        if ins.operands and ins.operands[0].type == X86_OP_IMM:
+            continue
+        # Look back within the same short dispatch sequence for a RIP-relative lea into rodata.
+        for back in range(max(0, idx - 12), idx):
+            prev = insns[back]
+            if prev.mnemonic != 'lea':
+                continue
+            table = _rip_target(prev)
+            if table is None or not any(lo <= table < hi for lo, hi in ro_ranges):
+                continue
+            # Scan consecutive signed 32-bit PC/table-relative offsets pointing into executable code.
+            for entry_idx in range(1024):
+                addr = table + entry_idx * 4
+                if not any(lo <= addr and addr + 4 <= hi for lo, hi in ro_ranges):
+                    break
+                rel = struct.unpack('<i', elf.read(addr, 4))[0]
+                dest = (table + rel) & 0xffffffffffffffff
+                if any(lo <= dest < hi for lo, hi in exec_ranges):
+                    recovered.add(dest)
+                else:
+                    break
+    return recovered
+
+
 def scan_x86_64(elf):
     """Scan x86-64 executable sections for syscall and %fs: TLS sites and build >=5-byte patch windows."""
     cs = Cs(CS_ARCH_X86, CS_MODE_64)
     cs.detail = True
     cs.skipdata = True
     sections = executable_sections(elf)
+    exec_ranges = [(addr, addr + len(data)) for addr, data in sections]
 
     decoded_sections = []
     targets = _known_entries(elf)
@@ -212,9 +247,15 @@ def scan_x86_64(elf):
         decoded_sections.append((address, data, insns))
         for ins in insns:
             base = _base_mnemonic(ins.mnemonic)
-            if base.startswith(('j', 'call', 'loop')) and ins.id and ins.operands and ins.operands[0].type == X86_OP_IMM:
+            if base.startswith(('j', 'call', 'loop', 'xbegin')) and ins.id and ins.operands and ins.operands[0].type == X86_OP_IMM:
                 targets.add(ins.operands[0].imm)
+            elif ins.mnemonic == 'lea' and ins.id:
+                lea_target = _rip_target(ins)
+                if lea_target is not None and any(lo <= lea_target < hi for lo, hi in exec_ranges):
+                    targets.add(lea_target)
+        targets.update(_recover_jump_table_targets(elf, insns, exec_ranges))
 
+    sorted_targets = sorted(targets)
     windows = []
     syscalls = []
     fs_sites = []
@@ -239,7 +280,7 @@ def scan_x86_64(elf):
             elif fs_mem is not None:
                 if _is_control_flow(ins):
                     raise ValueError(f'unsupported control-flow %fs: instruction at {ins.address:#x}: {ins.mnemonic} {ins.op_str}')
-                if 'fs:[' not in ins.op_str or fs_mem['base'] == 'rip':
+                if 'fs:[' not in ins.op_str or fs_mem['base'] in ('rip', 'eip'):
                     raise ValueError(f'unsupported %fs: instruction at {ins.address:#x}: {ins.mnemonic} {ins.op_str}')
                 non_mem = _non_mem_gprs(cs, ins)
                 if 'rsp' in non_mem or fs_mem['base'] in ('rsp', 'esp') or fs_mem['index'] in ('rsp', 'esp'):
@@ -254,6 +295,7 @@ def scan_x86_64(elf):
                     'mnemonic': ins.mnemonic, 'op_str': ins.op_str,
                     'mem': fs_mem, 'used_gprs': sorted(non_mem),
                     'has_high_byte': has_high_byte,
+                    'addr_size': ins.addr_size,
                 }
                 fs_sites.append(info)
             else:
@@ -287,16 +329,25 @@ def scan_x86_64(elf):
                     else:
                         number = None
 
-        # Partition into basic blocks: a block starts at targets/endbr64 or after control-flow.
+        # Partition into basic blocks: split at targets, endbr64, after control-flow,
+        # and after inter-function alignment padding (nop/int3) following a terminator.
         blocks = []
         block_start = 0
+        after_terminator = False
         for idx, (ins, _, _) in enumerate(annotated):
-            if idx > block_start and (ins.address in targets or _base_mnemonic(ins.mnemonic) in ('endbr64', 'endbr32')):
+            base = _base_mnemonic(ins.mnemonic)
+            if after_terminator and base in ('nop', 'int3'):
+                block_start = idx + 1
+                continue
+            after_terminator = False
+            if idx > block_start and (ins.address in targets or base in ('endbr64', 'endbr32')):
                 blocks.append((block_start, idx))
                 block_start = idx
             if _is_control_flow(ins):
                 blocks.append((block_start, idx + 1))
                 block_start = idx + 1
+                if base in ('ret', 'jmp', 'ud2', 'hlt', 'iret', 'iretq', 'int3'):
+                    after_terminator = True
         if block_start < len(annotated):
             blocks.append((block_start, len(annotated)))
 
@@ -342,6 +393,14 @@ def scan_x86_64(elf):
             for lo, hi in spans:
                 start_addr = annotated[lo][0].address
                 end_addr = annotated[hi][0].address + annotated[hi][0].size
+                # Reject if any known branch/code target lands strictly inside the patched bytes
+                # (including mid-instruction targets like `je +1; lock; cmpxchg`).
+                t_idx = bisect.bisect_right(sorted_targets, start_addr)
+                if t_idx < len(sorted_targets) and sorted_targets[t_idx] < end_addr:
+                    raise ValueError(
+                        f'branch target {sorted_targets[t_idx]:#x} falls inside x86-64 patch window '
+                        f'{start_addr:#x}..{end_addr:#x}'
+                    )
                 items = [annotated[i][2] for i in range(lo, hi + 1)]
                 windows.append({
                     'address': start_addr,
@@ -454,8 +513,8 @@ def lower_window_x86_64(window):
             mem = item['mem']
             lines.append('call _aot_thread_pointer')
             # rax holds Linux x86-64 TP (%fs:0). Compute offset = base + index*scale + disp.
-            # With 32-bit address-size override, wrap the offset to 32 bits before adding TP.
-            addr32 = (mem['base'] in REG32_NAMES) or (mem['index'] in REG32_NAMES)
+            # With 32-bit address-size override (addr_size == 4), wrap the offset to 32 bits before adding TP.
+            addr32 = (item.get('addr_size') == 4) or (mem['base'] in REG32_NAMES) or (mem['index'] in REG32_NAMES)
             lines.append('xor rdx, rdx')
             if mem['base']:
                 lines += [_load_guest_reg_into(mem['base'], 'rcx'), 'add rdx, rcx']

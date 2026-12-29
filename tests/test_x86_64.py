@@ -238,6 +238,75 @@ int protected_sum(int n) {
             with self.assertRaisesRegex(ValueError, '5-byte patch window'):
                 scan_x86_64(elf)
 
+    def test_x86_64_lea_xbegin_padding_mid_instruction_and_addr32_edge_cases(self):
+        from unittest.mock import patch
+        from aot.emit_x86_64 import lower_window_x86_64
+        # 1. RIP-relative lea target (0x100b) + padding after ret must not be absorbed into a window.
+        lea_code = bytes.fromhex('488d0504000000c3909090648b07c3')
+        with patch('aot.emit_x86_64.executable_sections', return_value=[(0x1000, lea_code)]):
+            with self.assertRaisesRegex(ValueError, '5-byte patch window'):
+                scan_x86_64(None)
+        # 2. Mid-instruction branch target (je 0x1006 -> inside lock cmpxchg at 0x1005..0x100a) must be rejected.
+        # 0x1000: nop; nop; nop; 0x1003: je 0x1006 (74 01); 0x1005: lock xadd fs:[rdi], eax (64 f0 0f c1 07); ret
+        mid_code = bytes.fromhex('909090' + '7401' + '64f00fc107' + 'c3')
+        with patch('aot.emit_x86_64.executable_sections', return_value=[(0x1000, mid_code)]):
+            with self.assertRaisesRegex(ValueError, 'falls inside x86-64 patch window'):
+                scan_x86_64(None)
+        # 3. Displacement-only 32-bit address-size override (67 64 8b 04 25 ff ff ff ff) must wrap offset to 32 bits.
+        addr32_code = bytes.fromhex('67648b0425ffffffffc3')
+        with patch('aot.emit_x86_64.executable_sections', return_value=[(0x1000, addr32_code)]):
+            windows, _, _ = scan_x86_64(None)
+        self.assertEqual(len(windows), 1)
+        lines, _, _ = lower_window_x86_64(windows[0])
+        self.assertIn('mov edx, edx', lines)
+        # 4. EIP-relative %fs: (64 67 8b 05 ff ff ff ff) must be rejected explicitly.
+        eip_code = bytes.fromhex('64678b05ffffffffc3')
+        with patch('aot.emit_x86_64.executable_sections', return_value=[(0x1000, eip_code)]):
+            with self.assertRaisesRegex(ValueError, 'unsupported %fs:'):
+                scan_x86_64(None)
+        # 5. Switch jump-table target (gcc -O2 -fcf-protection=none) with fallthrough into 2-byte syscall.
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            so = self.compile(root, 'sw', '''
+long sw_fn(int x, long b) {
+    long r = 0;
+    switch (x) {
+        case 0: r = b + 1; break;
+        case 1: r = b + 2; break;
+        case 2: r = b + 3; break;
+        case 3: r = b + 4; break;
+        case 4: r = b + 5; break;
+        case 5: r += b; /* fallthrough */
+        case 6: {
+            long ret;
+            __asm__ volatile("syscall" : "=a"(ret) : "a"(39) : "rcx", "r11", "memory");
+            return ret + r;
+        }
+        default: return -1;
+    }
+    return r;
+}
+''', ['-fcf-protection=none'])
+            elf = ELF.from_file(so, allow_tls=True, machines=(62,))
+            # Either cleanly forms a window not crossing case 6's target or rejects with 5-byte window error;
+            # must NEVER silently swallow case 6's jump-table entry.
+            try:
+                windows, _, _ = scan_x86_64(elf)
+            except ValueError as err:
+                self.assertRegex(str(err), '5-byte patch window|falls inside')
+            else:
+                from aot.emit_x86_64 import _recover_jump_table_targets, executable_sections
+                from capstone import Cs, CS_ARCH_X86, CS_MODE_64
+                cs = Cs(CS_ARCH_X86, CS_MODE_64); cs.detail = True; cs.skipdata = True
+                secs = executable_sections(elf)
+                exec_ranges = [(a, a + len(d)) for a, d in secs]
+                jtargets = set()
+                for a, d in secs:
+                    jtargets.update(_recover_jump_table_targets(elf, list(cs.disasm(d, a)), exec_ranges))
+                for w in windows:
+                    for t in jtargets:
+                        self.assertFalse(w['address'] < t < w['end'])
+
     def test_x86_64_syscall_free_tls_get_addr_and_mixed_provider_have_no_dangling_symbols(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
