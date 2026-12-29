@@ -62,16 +62,18 @@ static int linux_error(int e) {
 }
 int *elf___errno_location(void) { return &linux_errno; }
 static int translate_open_flags(int flags) {
-    int supported = 3 | 0100 | 0200 | 01000 | 02000 | 04000 | 0200000 | 0400000 | 02000000;
+    /* Linux AArch64 fcntl bit values (asm-generic/fcntl.h + arch/arm64). */
+    int supported = 3 | 0100 | 0200 | 0400 | 01000 | 02000 | 04000 | 040000 | 0100000 | 0400000 | 02000000;
     if ((flags & ~supported) || (flags & 3) == 3) { errno = EINVAL; return -1; }
     int native = flags & 3;
     if (flags & 0100) native |= O_CREAT;
     if (flags & 0200) native |= O_EXCL;
+    if (flags & 0400) native |= O_NOCTTY;
     if (flags & 01000) native |= O_TRUNC;
     if (flags & 02000) native |= O_APPEND;
     if (flags & 04000) native |= O_NONBLOCK;
-    if (flags & 0200000) native |= O_DIRECTORY;
-    if (flags & 0400000) native |= O_NOFOLLOW;
+    if (flags & 040000) native |= O_DIRECTORY;
+    if (flags & 0100000) native |= O_NOFOLLOW;
     if (flags & 02000000) native |= O_CLOEXEC;
     return native;
 }

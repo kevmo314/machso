@@ -18,9 +18,7 @@ extern struct tlv aot_tls_descriptor;
 extern void g___ctype_init(void);
 extern unsigned char g___libc_single_threaded;
 extern unsigned char g___environ[];
-extern void aot_original_init_0(int, char **, char **);
-extern void aot_original_init_1(int, char **, char **);
-extern void aot_original_init_2(int, char **, char **);
+/* AOT_CORE_INIT_DECLS */
 static _Thread_local int aot_thread_initialized;
 
 uintptr_t aot_import___stack_chk_guard = 0x51a7603952b34800;
@@ -30,7 +28,14 @@ unsigned char aot_import__rtld_global[0x10000];
 char **aot_import__dl_argv;
 int aot_import___libc_enable_secure;
 void *aot_import___libc_stack_end;
+ptrdiff_t aot_import___rseq_offset = -0xf00;
+unsigned int aot_import___rseq_size;
+unsigned int aot_import___rseq_flags;
 static uintptr_t auxiliary[] = {6, 16384, 16, 0, 26, 0, 0, 0};
+
+#ifndef AOT_TID_OFFSET
+#define AOT_TID_OFFSET 0x670
+#endif
 
 void *aot_thread_pointer(void) {
     unsigned char *tp = (unsigned char *)aot_tls_descriptor.address(&aot_tls_descriptor)+0x1000;
@@ -42,9 +47,12 @@ void *aot_thread_pointer(void) {
             pthread_threadid_np(NULL,&tid);
             __atomic_store_n(&g___libc_single_threaded,0,__ATOMIC_RELAXED);
         }
-        /* This profile's pthread descriptor is 0x740 bytes before TP; tid is
-         * its 32-bit member at offset 0xd0. Recursive mutexes need a nonzero ID. */
-        *(uint32_t *)(tp-0x670)=(uint32_t)(tid & 0x3fffffff);
+        /* The pthread descriptor precedes TP; tid sits at TP - AOT_TID_OFFSET.
+         * Recursive mutexes require a nonzero thread ID. Mark rseq cpu_id as
+         * uninitialized (-1) in unused pre-TCB space (clear of x18 at -0x1000
+         * and struct pthread above -0x800) so glibc takes its fallback path. */
+        *(uint32_t *)(tp-AOT_TID_OFFSET)=(uint32_t)(tid & 0x3fffffff);
+        *(int32_t *)(tp-0xf00+4)=-1;
         /* The original glibc initializer fills its own ctype TLS slots. */
         g___ctype_init();
     }
@@ -69,6 +77,7 @@ void aot_import__dl_allocate_tls(void) { __builtin_trap(); }
 void aot_import__dl_allocate_tls_init(void) { __builtin_trap(); }
 void aot_import__dl_rtld_di_serinfo(void) { __builtin_trap(); }
 void aot_import___nptl_change_stack_perm(void) { __builtin_trap(); }
+__attribute__((noreturn)) void aot_import__dl_fatal_printf(const char *fmt, ...) { (void)fmt; __builtin_trap(); }
 
 __attribute__((constructor)) static void aot_initialize(void) {
     *(uintptr_t *)(aot_import__rtld_global_ro+24) = 16384;
@@ -80,9 +89,8 @@ __attribute__((constructor)) static void aot_initialize(void) {
     aot_thread_pointer();
     int argc = *_NSGetArgc();
     char **argv = *_NSGetArgv(), **env = *_NSGetEnviron();
-    aot_original_init_0(argc, argv, env);
-    aot_original_init_1(argc, argv, env);
-    aot_original_init_2(argc, argv, env);
+/* AOT_CORE_INIT_CALLS */
+/* BUNDLE_INIT */
 }
 
 static int aot_linux_errno(int error) {
@@ -109,16 +117,19 @@ static int aot_linux_errno(int error) {
 }
 static long aot_result(long result) { return result == -1 ? -aot_linux_errno(errno) : result; }
 static int aot_open_flags(int flags) {
-    const int supported = 3|0100|0200|01000|02000|04000|0100000|0200000|0400000|02000000;
+    /* Linux AArch64 fcntl bit values (asm-generic/fcntl.h + arch/arm64). */
+    const int supported = 3|0100|0200|0400|01000|02000|04000|040000|0100000|0400000|02000000;
     if ((flags & ~supported) || (flags & 3) == 3) return -1;
     int native = flags & 3;
     if (flags & 0100) native |= O_CREAT;
     if (flags & 0200) native |= O_EXCL;
+    if (flags & 0400) native |= O_NOCTTY;
     if (flags & 01000) native |= O_TRUNC;
     if (flags & 02000) native |= O_APPEND;
     if (flags & 04000) native |= O_NONBLOCK;
-    if (flags & 0200000) native |= O_DIRECTORY;
-    if (flags & 0400000) native |= O_NOFOLLOW;
+    if (flags & 040000) native |= O_DIRECTORY;
+    if (flags & 0100000) native |= O_NOFOLLOW;
+    /* 0400000 is Linux arm64 O_LARGEFILE, a no-op on 64-bit platforms. */
     if (flags & 02000000) native |= O_CLOEXEC;
     return native;
 }
@@ -128,7 +139,7 @@ static long aot_openat(long dir, long path, long flags, long mode) {
     return aot_result(openat(dir == -100 ? AT_FDCWD : (int)dir, (const char *)path, native, (unsigned)mode));
 }
 static long aot_mmap(long address, long size, long protection, long flags, long fd, long offset) {
-    const long supported = 3|0x10|0x20|0x1000|0x4000|0x8000|0x10000|0x20000;
+    const long supported = 3|0x10|0x20|0x800|0x1000|0x4000|0x8000|0x10000|0x20000;
     if ((flags & ~supported) || (protection & ~7L) || ((flags & 3) != 1 && (flags & 3) != 2)) return -22;
     int native = (flags & 1) ? MAP_SHARED : MAP_PRIVATE;
     if (flags & 0x10) native |= MAP_FIXED;

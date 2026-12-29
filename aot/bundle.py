@@ -5,7 +5,7 @@ from pathlib import Path
 from machso import align
 from aot.graph import Graph, exported
 from aot.emit import emit, scan, save_frame, restore_frame, lower_x18, ELF_BASE
-from aot.lower import emit_native
+from aot.lower import emit_native, extract_tid_offset, PROVIDED_LOADER_IMPORTS
 
 
 @dataclass
@@ -23,6 +23,7 @@ class Plan:
     first_tls: bool = False
     tls_alignment: int = 16
     tls_symbols: dict = field(default_factory=dict)
+    tls_dtprel: dict = field(default_factory=dict)
     tls_modules: dict = field(default_factory=dict)
     overrides: dict = field(default_factory=dict)
     sites: list = field(default_factory=list)
@@ -145,7 +146,6 @@ class Bundle:
                 self.export_bridges[name] = (node, index, signature)
                 del self.plans[node.index].public[index]
         # A single static TLS image replaces loader-managed dynamic modules.
-        self.link_order = ([self.core] if self.core else [])+[n for n in self.nodes if n is not self.core]
         offset = 16
         alignment = max([16]+[n.elf.tls[7] for n in self.nodes if n.elf.tls])
         for i, node in enumerate(self.link_order):
@@ -164,6 +164,7 @@ class Bundle:
             for index, symbol in enumerate(node.elf.symbols):
                 if symbol['shndx']:
                     plan.tls_symbols[index] = plan.tls_offset+symbol['value']
+                    plan.tls_dtprel[index] = symbol['value']
                     plan.tls_modules[index] = plan.module_id
                 else:
                     provider = self.graph.bindings.get((node.index, index))
@@ -177,12 +178,15 @@ class Bundle:
                                 plan.imports[index] = label
                                 self.native_bridges[label] = (symbol['name'], signature)
                         elif owner.intrinsic:
+                            if symbol['name'] not in PROVIDED_LOADER_IMPORTS:
+                                raise ValueError(f'{node.name}: unsupported glibc loader import {symbol["name"]}')
                             plan.imports[index] = '_aot_import_'+symbol['name']
                         else:
                             plan.imports[index] = owner.symbol_name(definition_index)
                             definition = owner.elf.symbols[definition_index]
                             provider_plan = self.plans[owner.index]
                             plan.tls_symbols[index] = provider_plan.tls_offset+definition['value']
+                            plan.tls_dtprel[index] = definition['value']
                             plan.tls_modules[index] = provider_plan.module_id
                     elif symbol['info'] >> 4 == 2:
                         plan.imports[index] = None
@@ -226,7 +230,11 @@ class Bundle:
                            any(s['name']=='__tunable_get_val' and s['shndx'] for s in node.elf.symbols)), None)
             if loader is None:
                 raise ValueError('glibc bootstrap requires its matching loader binary for tunable defaults')
-            report = emit_native(directory, report, extract(loader.elf))
+            tid_offset = extract_tid_offset(self.core.elf)
+            report = emit_native(directory, report, extract(loader.elf),
+                                 core_initializers=len(components[self.core.index]['initializers']),
+                                 tid_offset=tid_offset)
+            report['tid_offset'] = tid_offset
             native = (directory/'native.c').read_text()
             # Generate static module access from the TLS plan, without a loader.
             native = native.replace('if (index[0] != 1) __builtin_trap();\n    return (unsigned char *)aot_thread_pointer()+16+index[1];',
@@ -268,13 +276,10 @@ class Bundle:
                 declarations.append(f'extern void {name}(void);\n'
                                     f'static void (*volatile {name}_pointer)(void)={name};')
                 finalizers.append(name+'_pointer();')
-        if self.core:
-            native = native.replace('aot_original_init_2(argc, argv, env);', 'aot_original_init_2(argc, argv, env);\n'+'\n'.join(calls))
-        else:
-            native = native.replace('/* BUNDLE_INIT */', '\n'.join(calls))
+        native = native.replace('/* BUNDLE_INIT */', '\n'.join(calls))
         # Declarations must precede the constructor calls.
         native = '\n'.join(declarations)+'\n'+native
-        if finalizers:
+        if finalizers or self.core:
             native += '\n__attribute__((destructor)) static void aot_finalize(void) {'+('aot_linux___call_tls_dtors(); ' if self.core else '')+' '.join(reversed(finalizers))+'}\n'
         from aot.native_abi import emit_pointer_resolver
         native += ''.join(emit_pointer_resolver(owner) for owner in self.native_pointer_providers)
