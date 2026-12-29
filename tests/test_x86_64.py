@@ -191,27 +191,173 @@ int protected_sum(int n) {
         with patch('aot.emit_x86_64.executable_sections', return_value=[(0x1000, short_code)]):
             with self.assertRaisesRegex(ValueError, '5-byte patch window'):
                 scan_x86_64(None)
+        # Control-flow %fs: jump (jmp qword ptr fs:[0]) must be rejected.
+        fs_jmp = bytes.fromhex('64ff242500000000')
+        with patch('aot.emit_x86_64.executable_sections', return_value=[(0x1000, fs_jmp)]):
+            with self.assertRaisesRegex(ValueError, 'control-flow %fs:'):
+                scan_x86_64(None)
+        # Skip-data undecodable byte alongside valid code must not raise CS_ERR_SKIPDATA.
+        bad_tail = bytes.fromhex('909090909006')
+        with patch('aot.emit_x86_64.executable_sections', return_value=[(0x1000, bad_tail)]):
+            windows, _, _ = scan_x86_64(None)
+            self.assertEqual(windows, [])
+        # Prefixed control-flow (notrack jmp rax) must NOT be absorbed into a window with following %fs:.
+        notrack_then_fs = bytes.fromhex('3effe0' + '648b07' + 'c3')  # notrack jmp rax; mov eax, fs:[rdi]; ret
+        with patch('aot.emit_x86_64.executable_sections', return_value=[(0x1000, notrack_then_fs)]):
+            with self.assertRaisesRegex(ValueError, '5-byte patch window'):
+                scan_x86_64(None)
+        # Back-to-back syscalls: second syscall must NOT reuse first syscall's rax constant.
+        two_svcs = bytes.fromhex('b827000000' + '0f05' + '0f05' + 'c3')  # mov eax,39; syscall; syscall; ret
+        with patch('aot.emit_x86_64.executable_sections', return_value=[(0x1000, two_svcs)]):
+            _, syscalls, _ = scan_x86_64(None)
+            self.assertEqual([s['number'] for s in syscalls], [39, None])
+
+    def test_x86_64_fs_high_byte_and_movabs_lowering(self):
+        from unittest.mock import patch
+        from aot.emit_x86_64 import lower_window_x86_64, LEGACY_SCRATCH_ORDER
+        # mov ah, byte ptr fs:[0] (64 8a 24 25 00 00 00 00) and movabs rax, fs:[0x28] (64 48 a1 28 00 00 00 00 00 00 00)
+        code = bytes.fromhex('648a242500000000' + '6448a1280000000000000000' + 'c3')
+        with patch('aot.emit_x86_64.executable_sections', return_value=[(0x1000, code)]):
+            windows, _, _ = scan_x86_64(None)
+        self.assertEqual(len(windows), 1)
+        lines, _, _ = lower_window_x86_64(windows[0])
+        ah_inst = next(l for l in lines if l.startswith('mov ah,'))
+        self.assertTrue(any(f'[{r}]' in ah_inst for r in LEGACY_SCRATCH_ORDER), ah_inst)
+        self.assertTrue(any(l.startswith('mov rax,') and '[' in l for l in lines), lines)
+        self.assertFalse(any(l.startswith('movabs rax,') for l in lines))
+
+    def test_x86_64_known_entry_after_padding_is_not_absorbed(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        # 0x1000: nop; nop; nop; 0x1003 (symbol entry): mov eax, fs:[rdi] (3 bytes); ret
+        code = bytes.fromhex('909090' + '648b07' + 'c3')
+        elf = SimpleNamespace(
+            symbols=[{'shndx': 1, 'value': 0x1003}], relocs=[], tag=lambda t: 0,
+        )
+        with patch('aot.emit_x86_64.executable_sections', return_value=[(0x1000, code)]):
+            with self.assertRaisesRegex(ValueError, '5-byte patch window'):
+                scan_x86_64(elf)
+
+    def test_x86_64_syscall_free_tls_get_addr_and_mixed_provider_have_no_dangling_symbols(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            # Syscall-free library with default GD TLS (__tls_get_addr)
+            self.compile(root, 'gd', '''
+__thread int counter = 9;
+int bump(void) { return ++counter; }
+void *__tls_get_addr(void *p) { return p; }
+''', ['-Wl,-soname,gd.so'])
+            # Prepare with a mixed native provider (one query + one ordinary scalar)
+            self.compile(root, 'mixed_prov', '''
+int scalar_fn(int x) { return x + 1; }
+int query_fn(int id, void **out) { *out = (void *)scalar_fn; return id; }
+''', ['-Wl,-soname,mixed_prov.so'])
+            app = self.compile(root, 'mixed_app', '''
+extern int scalar_fn(int);
+extern int query_fn(int, void **);
+__thread int tls_v = 3;
+int use_all(void) { void *p = 0; query_fn(0, &p); return scalar_fn(tls_v); }
+''', ['-L' + str(root), '-l:mixed_prov.so', '-ftls-model=initial-exec'])
+            iface = root / 'mixed_prov.json'
+            iface.write_text(json.dumps({
+                'schema': 1, 'architecture': 'x86_64', 'soname': 'mixed_prov.so',
+                'native_install_name': '@rpath/libmixed.dylib',
+                'exports': ['scalar_fn', 'query_fn'],
+                'signatures': {
+                    'scalar_fn': {'arguments': ['i32'], 'result': 'i32'},
+                    'query_fn': {
+                        'arguments': ['i32', 'ptr'], 'result': 'i32',
+                        'function_pointer_output': {'argument': 1, 'unavailable_result': 500},
+                    },
+                },
+            }))
+            report = prepare_bundle(app, root / 'prepared', native_providers=[iface])
+            native_c = (root / 'prepared/native.c').read_text()
+            abi_s = (root / 'prepared/native_abi.S').read_text()
+            self.assertIn('aot_import___tls_get_addr', native_c)
+            # Resolver must NOT reference a nonexistent bridge for ordinary scalar_fn.
+            self.assertIn('query_fn', report['native_abi_bridges'])
+            self.assertNotIn('scalar_fn', report['native_abi_bridges'])
+            self.assertNotIn('_aot_native_n1_s0', native_c)
+            self.assertIn('_aot_native_n1_s1', abi_s)
+
+    @unittest.skipUnless(shutil.which('cc') and __import__('platform').machine() == 'x86_64',
+                         'requires x86-64 host C compiler')
+    def test_x86_64_bridge_preserves_16_byte_stack_alignment_at_runtime(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            asm_parts = []
+            for name, args, out_idx in (
+                ('bridge2', ['i32', 'ptr'], 1),
+                ('bridge7', ['i64'] * 6 + ['ptr'], 6),
+                ('bridge8', ['i64'] * 6 + ['i32', 'ptr'], 7),
+            ):
+                asm = emit_bridge(
+                    name, 'target_' + name,
+                    {'arguments': args, 'result': 'i32',
+                     'function_pointer_output': {'argument': out_idx, 'unavailable_result': 500}},
+                    pointer_resolver='resolve_ptr', private=False, architecture='x86_64',
+                )
+                asm_parts.append(asm.replace('.private_extern', '#'))
+            (root / 'bridges.S').write_text('\n'.join(asm_parts))
+            (root / 'main.c').write_text('''
+#include <assert.h>
+#include <stdint.h>
+static int dummy(void) { return 7; }
+static void check_aligned(void) {
+    /* Verify aligned SSE store does not fault and rsp is 16-byte aligned in callee. */
+    volatile __attribute__((aligned(16))) char buf[16];
+    __asm__ volatile("movaps %%xmm0, %0" : "=m"(buf) :: "memory");
+}
+void *resolve_ptr(void *p) { check_aligned(); return p; }
+int target_bridge2(int a, void **out) { check_aligned(); *out = (void *)dummy; return a; }
+int target_bridge7(long a, long b, long c, long d, long e, long f, void **out) {
+    check_aligned(); assert(a+b+c+d+e+f == 21); *out = (void *)dummy; return 0;
+}
+int target_bridge8(long a, long b, long c, long d, long e, long f, int g, void **out) {
+    check_aligned(); assert(a+b+c+d+e+f+g == 28); *out = (void *)dummy; return 0;
+}
+extern int bridge2(int, void **);
+extern int bridge7(long, long, long, long, long, long, void **);
+extern int bridge8(long, long, long, long, long, long, int, void **);
+int main(void) {
+    void *p = 0;
+    assert(bridge2(0, &p) == 0 && p == (void *)dummy);
+    p = 0;
+    assert(bridge7(1,2,3,4,5,6,&p) == 0 && p == (void *)dummy);
+    p = 0;
+    assert(bridge8(1,2,3,4,5,6,7,&p) == 0 && p == (void *)dummy);
+    return 0;
+}
+''')
+            exe = root / 'check_bridge'
+            subprocess.run(['cc', '-no-pie', str(root / 'main.c'), str(root / 'bridges.S'), '-o', str(exe)], check=True)
+            subprocess.run([str(exe)], check=True)
 
     def test_x86_64_ifunc_resolver_evaluates_rip_relative_selection(self):
         from types import SimpleNamespace
         from aot.ifunc import Resolver
-        # endbr64; xor eax, eax; test eax, eax; jnz +7; lea rax, [rip+0x10]; ret; ...
+        # endbr64; xor eax, eax; add eax, -1 (CF must be 0); jc fail;
+        # mov eax, 1; shr eax, 1 (CF must be 1); jnc fail; lea rax, [rip+0x10]; ret
         code = bytes.fromhex(
             'f30f1efa'              # 0x1000: endbr64
             '31c0'                  # 0x1004: xor eax, eax
-            '85c0'                  # 0x1006: test eax, eax
-            '7508'                  # 0x1008: jnz 0x1012
-            '488d0510000000'        # 0x100a: lea rax, [rip + 0x10] -> 0x1011 + 0x10 = 0x1021
-            'c3'                    # 0x1011: ret
-            '488d0520000000'        # 0x1012: lea rax, [rip + 0x20]
-            'c3'                    # 0x1019: ret
+            '83c0ff'                # 0x1006: add eax, -1  (0 + 0xffffffff -> no carry!)
+            '7213'                  # 0x1009: jc 0x101e (fail)
+            'b801000000'            # 0x100b: mov eax, 1
+            'd1e8'                  # 0x1010: shr eax, 1  (CF = 1)
+            '730a'                  # 0x1012: jnc 0x101e (fail)
+            '488d0510000000'        # 0x1014: lea rax, [rip + 0x10] -> 0x101b + 0x10 = 0x102b
+            'c3'                    # 0x101b: ret
+            '9090'                  # 0x101c: pad
+            '31c0c3'                # 0x101e: fail: xor eax, eax; ret
         ) + b'\x90' * 0x40
         elf = SimpleNamespace(
             machine=62, relocs=[], symbols=[],
             loads=[(1, 5, 0, 0x1000, 0, len(code), len(code), 0x1000)],
             read=lambda addr, size: code[addr - 0x1000:addr - 0x1000 + size],
         )
-        self.assertEqual(Resolver(elf).resolve(0x1000), 0x1021)
+        self.assertEqual(Resolver(elf).resolve(0x1000), 0x102b)
 
     @unittest.skipUnless(shutil.which('cc') and __import__('platform').machine() == 'x86_64',
                          'requires x86-64 host C compiler')

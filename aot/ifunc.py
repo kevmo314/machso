@@ -33,6 +33,11 @@ class Resolver:
             if symbol['shndx']:
                 return symbol['value']+addend
             raise ValueError(f'IFUNC reads unsupported import {symbol["name"]}')
+        for p in self.elf.loads:
+            if p[3] <= address and address + size <= p[3] + p[5]:
+                return int.from_bytes(self.elf.read(address, size), 'little')
+            if p[3] + p[5] <= address and address + size <= p[3] + p[6]:
+                return 0
         return int.from_bytes(self.elf.read(address, size), 'little')
 
     def resolve(self, address):
@@ -176,10 +181,12 @@ class Resolver:
             elif m in ('add', 'sub'):
                 a, bits = read_op(ops[0], next_pc)
                 b, _ = read_op(ops[1], next_pc)
+                mask = (1 << bits) - 1
+                a &= mask
+                b &= mask
                 if m == 'add':
                     res = a + b
                     put_reg(ops[0].reg, res)
-                    mask = (1 << bits) - 1
                     sign = 1 << (bits - 1)
                     zf = (res & mask) == 0
                     sf = bool(res & sign)
@@ -191,11 +198,24 @@ class Resolver:
             elif m in ('shr', 'shl'):
                 a, bits = read_op(ops[0], next_pc)
                 cnt, _ = read_op(ops[1], next_pc)
+                mask = (1 << bits) - 1
+                sign = 1 << (bits - 1)
+                a &= mask
                 cnt &= 63 if bits == 64 else 31
-                res = (a >> cnt) if m == 'shr' else (a << cnt)
-                put_reg(ops[0].reg, res)
                 if cnt:
-                    set_logic(res, bits)
+                    if m == 'shr':
+                        cf = bool((a >> (cnt - 1)) & 1)
+                        res = a >> cnt
+                        if cnt == 1:
+                            of = bool(a & sign)
+                    else:
+                        cf = bool((a >> (bits - cnt)) & 1)
+                        res = (a << cnt) & mask
+                        if cnt == 1:
+                            of = bool(res & sign) != cf
+                    zf = (res & mask) == 0
+                    sf = bool(res & sign)
+                    put_reg(ops[0].reg, res)
             elif m == 'test':
                 a, bits = read_op(ops[0], next_pc)
                 b, _ = read_op(ops[1], next_pc)

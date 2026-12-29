@@ -337,6 +337,10 @@ class Bundle:
                 native += 'static const uintptr_t aot_ptr_guard = 0x91c57380ea2764bcULL;\n'
                 native += (f'void *aot_thread_pointer(void) {{unsigned char *tp=(unsigned char *)aot_tls_descriptor.address(&aot_tls_descriptor)+{hex(self.tls_tp_offset)};'
                            'if (!aot_thread_initialized) {aot_thread_initialized=1; *(void **)tp=tp; *(uintptr_t *)(tp+0x28)=aot_stack_guard; *(uintptr_t *)(tp+0x30)=aot_ptr_guard;} return tp;}\n')
+                native += ('void *aot_import___tls_get_addr(const uintptr_t *index) {\n    switch (index[0]) {\n' +
+                           ''.join(f'    case {self.plans[n.index].module_id}: return (unsigned char *)aot_thread_pointer()+({self.plans[n.index].tls_offset})+index[1];\n'
+                                   for n in self.link_order if n.elf.tls) +
+                           '    default: __builtin_trap();\n    }\n}\n')
             else:
                 native += 'void *aot_thread_pointer(void) {return (unsigned char *)aot_tls_descriptor.address(&aot_tls_descriptor)+0x1000;}\n'
             native += '__attribute__((constructor)) static void aot_initialize(void) {int argc=*_NSGetArgc();char **argv=*_NSGetArgv(), **env=*_NSGetEnviron();\n/* BUNDLE_INIT */\n}\n'
@@ -362,7 +366,7 @@ class Bundle:
         if finalizers or self.core:
             native += '\n__attribute__((destructor)) static void aot_finalize(void) {'+('aot_linux___call_tls_dtors(); ' if self.core else '')+' '.join(reversed(finalizers))+'}\n'
         from aot.native_abi import emit_pointer_resolver
-        native += ''.join(emit_pointer_resolver(owner) for owner in self.native_pointer_providers)
+        native += ''.join(emit_pointer_resolver(owner, architecture=self.architecture) for owner in self.native_pointer_providers)
         for owner in self.native_pointer_providers:
             required = set(owner.native.get('signatures', {}))
             required.update(owner.native.get('signature_report', {}).get('unsupported', {}))

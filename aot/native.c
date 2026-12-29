@@ -449,6 +449,16 @@ static long aot_brk(long requested) {
     pthread_mutex_unlock(&brk_lock);
     return result;
 }
+static long aot_gettimeofday(long tv_ptr, long tz_ptr) {
+    struct timeval tv;
+    if (gettimeofday(&tv, (void *)tz_ptr) == -1) return -aot_linux_errno(errno);
+    if (tv_ptr) {
+        int64_t *out = (void *)tv_ptr;
+        out[0] = (int64_t)tv.tv_sec;
+        out[1] = (int64_t)tv.tv_usec;
+    }
+    return 0;
+}
 struct linux_timespec { int64_t seconds, nanoseconds; };
 static int aot_clock_id(long id, clockid_t *out) {
     switch (id) {

@@ -5,6 +5,11 @@ import struct
 from pathlib import Path
 from capstone import Cs, CS_ARCH_X86, CS_MODE_64
 from capstone.x86 import (
+    X86_GRP_CALL,
+    X86_GRP_INT,
+    X86_GRP_IRET,
+    X86_GRP_JUMP,
+    X86_GRP_RET,
     X86_OP_IMM,
     X86_OP_MEM,
     X86_OP_REG,
@@ -51,23 +56,44 @@ REG32_NAMES = {
 }
 
 SCRATCH_ORDER = ['rbp', 'r11', 'r10', 'r9', 'r8', 'rcx', 'rdx', 'rsi', 'rdi', 'rax', 'rbx', 'r12', 'r13', 'r14', 'r15']
+LEGACY_SCRATCH_ORDER = ['rbp', 'rcx', 'rdx', 'rsi', 'rdi', 'rax', 'rbx']
+HIGH_BYTE_REGS = {'ah', 'bh', 'ch', 'dh'}
+INSTRUCTION_PREFIXES = {'notrack', 'bnd', 'rep', 'repz', 'repe', 'repnz', 'repne', 'lock', 'data16', 'addr32'}
 
-CONTROL_FLOW_PREFIXES = ('j', 'loop', 'ret', 'call', 'iret', 'sysret', 'ud', 'int', 'hlt')
+CONTROL_FLOW_PREFIXES = ('j', 'loop', 'ret', 'call', 'iret', 'sysret', 'ud', 'int', 'hlt', 'xbegin')
+CONTROL_FLOW_GROUPS = {X86_GRP_JUMP, X86_GRP_CALL, X86_GRP_RET, X86_GRP_INT, X86_GRP_IRET}
 
 
-def _is_control_flow(mnemonic):
-    return mnemonic == 'endbr64' or mnemonic == 'endbr32' or mnemonic.startswith(CONTROL_FLOW_PREFIXES)
+def _base_mnemonic(mnemonic):
+    parts = mnemonic.split()
+    while len(parts) > 1 and parts[0] in INSTRUCTION_PREFIXES:
+        parts.pop(0)
+    return parts[0]
+
+
+def _is_control_flow(ins_or_mnemonic):
+    if isinstance(ins_or_mnemonic, str):
+        base = _base_mnemonic(ins_or_mnemonic)
+        return base != 'syscall' and (base in ('endbr64', 'endbr32') or base.startswith(CONTROL_FLOW_PREFIXES))
+    ins = ins_or_mnemonic
+    base = _base_mnemonic(ins.mnemonic)
+    if base == 'syscall':
+        return False
+    if base in ('endbr64', 'endbr32') or base.startswith(CONTROL_FLOW_PREFIXES):
+        return True
+    return bool(ins.id and any(g in CONTROL_FLOW_GROUPS for g in ins.groups))
 
 
 def _canonical_gprs(cs, ins):
     """Return canonical 64-bit GPR names touched (explicitly or implicitly) by ins."""
+    if not ins.id:
+        return set()
     regs = set()
-    if ins.id:
-        reads, writes = ins.regs_access()
-        for r in list(reads) + list(writes):
-            name = cs.reg_name(r)
-            if name in REG_CANONICAL:
-                regs.add(REG_CANONICAL[name])
+    reads, writes = ins.regs_access()
+    for r in list(reads) + list(writes):
+        name = cs.reg_name(r)
+        if name in REG_CANONICAL:
+            regs.add(REG_CANONICAL[name])
     for op in ins.operands:
         if op.type == X86_OP_REG:
             name = cs.reg_name(op.reg)
@@ -144,6 +170,34 @@ def _non_mem_gprs(cs, ins):
     return regs
 
 
+def _known_entries(elf):
+    """Collect known code entry addresses from ELF symbols, relocations, and init/fini metadata."""
+    entries = set()
+    if elf is None:
+        return entries
+    for sym in getattr(elf, 'symbols', ()):
+        if sym['shndx'] and sym['value']:
+            entries.add(sym['value'])
+    for _, kind, index, addend in getattr(elf, 'relocs', ()):
+        if kind in (8, 37) and addend:
+            entries.add(addend)
+        elif kind in (1, 6, 7):
+            sym = elf.symbols[index]
+            if sym['shndx']:
+                entries.add(sym['value'] + addend)
+    for tag in (12, 13):
+        if elf.tag(tag):
+            entries.add(elf.tag(tag))
+    for addr_tag, size_tag in ((25, 27), (26, 28)):
+        addr, size = elf.tag(addr_tag), elf.tag(size_tag)
+        if addr and size:
+            for i in range(0, size, 8):
+                val = struct.unpack('<Q', elf.read(addr + i, 8))[0]
+                if val:
+                    entries.add(val)
+    return entries
+
+
 def scan_x86_64(elf):
     """Scan x86-64 executable sections for syscall and %fs: TLS sites and build >=5-byte patch windows."""
     cs = Cs(CS_ARCH_X86, CS_MODE_64)
@@ -152,12 +206,13 @@ def scan_x86_64(elf):
     sections = executable_sections(elf)
 
     decoded_sections = []
-    targets = set()
+    targets = _known_entries(elf)
     for address, data in sections:
         insns = list(cs.disasm(data, address))
         decoded_sections.append((address, data, insns))
         for ins in insns:
-            if ins.mnemonic.startswith(('j', 'call', 'loop')) and ins.operands and ins.operands[0].type == X86_OP_IMM:
+            base = _base_mnemonic(ins.mnemonic)
+            if base.startswith(('j', 'call', 'loop')) and ins.id and ins.operands and ins.operands[0].type == X86_OP_IMM:
                 targets.add(ins.operands[0].imm)
 
     windows = []
@@ -169,7 +224,7 @@ def scan_x86_64(elf):
         number = None
         annotated = []
         for ins in insns:
-            if ins.address in targets or ins.mnemonic in ('endbr64', 'endbr32'):
+            if ins.address in targets or _base_mnemonic(ins.mnemonic) in ('endbr64', 'endbr32'):
                 number = None
             fs_mem = _fs_operand(cs, ins) if ins.id else None
             has_gs = ins.id and any(op.type == X86_OP_MEM and op.mem.segment == X86_REG_GS for op in ins.operands)
@@ -182,16 +237,23 @@ def scan_x86_64(elf):
                 info = {'address': ins.address, 'size': ins.size, 'kind': 'syscall', 'number': number}
                 syscalls.append(info)
             elif fs_mem is not None:
-                if 'fs:[' not in ins.op_str:
+                if _is_control_flow(ins):
+                    raise ValueError(f'unsupported control-flow %fs: instruction at {ins.address:#x}: {ins.mnemonic} {ins.op_str}')
+                if 'fs:[' not in ins.op_str or fs_mem['base'] == 'rip':
                     raise ValueError(f'unsupported %fs: instruction at {ins.address:#x}: {ins.mnemonic} {ins.op_str}')
                 non_mem = _non_mem_gprs(cs, ins)
                 if 'rsp' in non_mem or fs_mem['base'] in ('rsp', 'esp') or fs_mem['index'] in ('rsp', 'esp'):
                     raise ValueError(f'unsupported %fs: instruction using rsp at {ins.address:#x}: {ins.mnemonic} {ins.op_str}')
+                has_high_byte = any(
+                    op.type == X86_OP_REG and cs.reg_name(op.reg) in HIGH_BYTE_REGS
+                    for op in ins.operands
+                )
                 kind = 'fs'
                 info = {
                     'address': ins.address, 'size': ins.size, 'kind': 'fs',
                     'mnemonic': ins.mnemonic, 'op_str': ins.op_str,
                     'mem': fs_mem, 'used_gprs': sorted(non_mem),
+                    'has_high_byte': has_high_byte,
                 }
                 fs_sites.append(info)
             else:
@@ -202,11 +264,11 @@ def scan_x86_64(elf):
                     'mnemonic': ins.mnemonic, 'op_str': ins.op_str,
                     'bytes': bytes(ins.bytes), 'rip_target': rip_target,
                     'used_gprs': sorted(used),
-                    'replayable': bool(ins.id) and not _is_control_flow(ins.mnemonic) and 'rsp' not in used,
+                    'replayable': bool(ins.id) and not _is_control_flow(ins) and 'rsp' not in used,
                 }
             annotated.append((ins, kind, info))
             # Update tracked syscall number in eax/rax.
-            if _is_control_flow(ins.mnemonic):
+            if ins.mnemonic == 'syscall' or _is_control_flow(ins):
                 number = None
             elif ins.id:
                 _, writes = ins.regs_access()
@@ -229,10 +291,10 @@ def scan_x86_64(elf):
         blocks = []
         block_start = 0
         for idx, (ins, _, _) in enumerate(annotated):
-            if idx > block_start and (ins.address in targets or ins.mnemonic in ('endbr64', 'endbr32')):
+            if idx > block_start and (ins.address in targets or _base_mnemonic(ins.mnemonic) in ('endbr64', 'endbr32')):
                 blocks.append((block_start, idx))
                 block_start = idx
-            if _is_control_flow(ins.mnemonic):
+            if _is_control_flow(ins):
                 blocks.append((block_start, idx + 1))
                 block_start = idx + 1
         if block_start < len(annotated):
@@ -337,8 +399,9 @@ def restore_frame_x86_64():
     return lines
 
 
-def _pick_scratch(used, count):
-    chosen = [reg for reg in SCRATCH_ORDER if reg not in used][:count]
+def _pick_scratch(used, count, legacy_only=False):
+    pool = LEGACY_SCRATCH_ORDER if legacy_only else SCRATCH_ORDER
+    chosen = [reg for reg in pool if reg not in used][:count]
     if len(chosen) < count:
         raise ValueError(f'not enough scratch registers for x86-64 lowering (used={sorted(used)})')
     return chosen
@@ -390,9 +453,12 @@ def lower_window_x86_64(window):
         elif kind == 'fs':
             mem = item['mem']
             lines.append('call _aot_thread_pointer')
-            # rax now holds Linux x86-64 TP (%fs:0). Compute EA = tp + base + index*scale + disp.
+            # rax holds Linux x86-64 TP (%fs:0). Compute offset = base + index*scale + disp.
+            # With 32-bit address-size override, wrap the offset to 32 bits before adding TP.
+            addr32 = (mem['base'] in REG32_NAMES) or (mem['index'] in REG32_NAMES)
+            lines.append('xor rdx, rdx')
             if mem['base']:
-                lines += [_load_guest_reg_into(mem['base'], 'rcx'), 'add rax, rcx']
+                lines += [_load_guest_reg_into(mem['base'], 'rcx'), 'add rdx, rcx']
             if mem['index']:
                 lines.append(_load_guest_reg_into(mem['index'], 'rcx'))
                 if mem['scale'] == 2:
@@ -401,13 +467,20 @@ def lower_window_x86_64(window):
                     lines.append('shl rcx, 2')
                 elif mem['scale'] == 8:
                     lines.append('shl rcx, 3')
-                lines.append('add rax, rcx')
+                lines.append('add rdx, rcx')
             if mem['disp']:
-                lines += [f'movabs rcx, {mem["disp"]}', 'add rax, rcx']
-            lines.append('mov [rbp + 128], rax')
+                lines += [f'movabs rcx, {mem["disp"]}', 'add rdx, rcx']
+            if addr32:
+                lines.append('mov edx, edx')
+            lines += ['add rax, rdx', 'mov [rbp + 128], rax']
 
             used = set(item['used_gprs']) | {'rsp'}
-            frame_reg, ea_reg = _pick_scratch(used, 2)
+            if item.get('has_high_byte'):
+                # Instructions touching ah/bh/ch/dh cannot encode REX prefixes (r8-r15).
+                (ea_reg,) = _pick_scratch(used, 1, legacy_only=True)
+                (frame_reg,) = _pick_scratch(used | {ea_reg}, 1)
+            else:
+                frame_reg, ea_reg = _pick_scratch(used, 2)
             # Restore XMMs and all non-scratch guest GPRs, then execute rewritten instruction.
             lines.append('mov rax, [rbp + 144]')
             for i in range(16):
@@ -423,7 +496,8 @@ def lower_window_x86_64(window):
                 f'mov {ea_reg}, [{frame_reg} + 128]',
             ]
             rewritten_ops = re.sub(r'\bfs:\[[^\]]+\]', f'[{ea_reg}]', item['op_str'], count=1)
-            lines.append(f'{item["mnemonic"]} {rewritten_ops}')
+            mnemonic = 'mov' if item['mnemonic'] == 'movabs' else item['mnemonic']
+            lines.append(f'{mnemonic} {rewritten_ops}')
             lines += [
                 'pushfq',
                 f'pop qword ptr [{frame_reg} + 136]',
@@ -576,10 +650,24 @@ def emit_x86_64(source, directory, plan=None):
         template[:tls[5]] = elf.data[tls[2]:tls[2] + tls[5]]
     tls_pointers = []
     if tls:
-        for target, kind, _, addend in elf.relocs:
-            if tls[3] <= target < tls[3] + tls[5] and kind == 8:
-                tls_pointers.append((target - tls[3], addend))
+        for target, kind, index, addend in elf.relocs:
+            if not (tls[3] <= target < tls[3] + tls[5]):
+                continue
+            if kind == 8:
+                tls_pointers.append((target - tls[3], f'.quad Lelf_{addend:x}'))
                 labels.add(addend)
+            elif kind == 1:
+                symbol = elf.symbols[index]
+                if symbol['shndx']:
+                    value = ifuncs.get(symbol['value'], symbol['value']) + addend
+                    tls_pointers.append((target - tls[3], f'.quad Lelf_{value:x}'))
+                    labels.add(value)
+                else:
+                    binding = plan.imports.get(index) if plan else '_aot_import_' + symbol['name']
+                    if binding is None and symbol['info'] >> 4 != 2:
+                        raise ValueError(f'unresolved required TLS template import {symbol["name"]}')
+                    expr = f'.quad {binding or 0}{addend:+d}' if addend else f'.quad {binding or 0}'
+                    tls_pointers.append((target - tls[3], expr))
 
     def array_values(address, size):
         relocated = {}
@@ -605,6 +693,7 @@ def emit_x86_64(source, directory, plan=None):
                    '.p2align 4', '.byte 0x90']
 
     filenames = []
+    emitted_labels = set()
     for load_index, (p, segment_name) in enumerate(zip(elf.loads, segment_names)):
         filename = f'load{load_index}.bin'
         filenames.append(filename)
@@ -620,6 +709,8 @@ def emit_x86_64(source, directory, plan=None):
         cursor = start
         for event in events:
             if event < cursor:
+                if event in labels and event not in emitted_labels:
+                    raise ValueError(f'label {event:#x} falls inside a patched x86-64 span ending at {cursor:#x}')
                 continue
             if event > cursor:
                 size = event - cursor
@@ -627,7 +718,8 @@ def emit_x86_64(source, directory, plan=None):
                     output.extend(literal_bytes(load_bytes(elf, p, cursor, size)))
                 else:
                     output.append(f'.incbin "{filename}", {cursor - floor}, {size}')
-            if event in labels:
+            if event in labels and event not in emitted_labels:
+                emitted_labels.add(event)
                 output += [f'.globl Lelf_{event:x}', f'.private_extern Lelf_{event:x}', f'Lelf_{event:x}:']
             cursor = event
             if event in replacements:
@@ -696,7 +788,7 @@ def emit_x86_64(source, directory, plan=None):
             output.append(f'Laot_tls_{name}:')
         cursor = event
         if event in tls_replacements:
-            output.append(f'.quad Lelf_{tls_replacements[event]:x}')
+            output.append(tls_replacements[event])
             cursor += 8
 
     # The last module in link order appends the TCB right after all static TLS blocks.
