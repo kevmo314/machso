@@ -28,7 +28,14 @@ unsigned char aot_import__rtld_global[0x10000];
 char **aot_import__dl_argv;
 int aot_import___libc_enable_secure;
 void *aot_import___libc_stack_end;
+ptrdiff_t aot_import___rseq_offset;
+unsigned int aot_import___rseq_size;
+unsigned int aot_import___rseq_flags;
 static uintptr_t auxiliary[] = {6, 16384, 16, 0, 26, 0, 0, 0};
+
+#ifndef AOT_TID_OFFSET
+#define AOT_TID_OFFSET 0x670
+#endif
 
 void *aot_thread_pointer(void) {
     unsigned char *tp = (unsigned char *)aot_tls_descriptor.address(&aot_tls_descriptor)+0x1000;
@@ -40,9 +47,9 @@ void *aot_thread_pointer(void) {
             pthread_threadid_np(NULL,&tid);
             __atomic_store_n(&g___libc_single_threaded,0,__ATOMIC_RELAXED);
         }
-        /* This profile's pthread descriptor is 0x740 bytes before TP; tid is
-         * its 32-bit member at offset 0xd0. Recursive mutexes need a nonzero ID. */
-        *(uint32_t *)(tp-0x670)=(uint32_t)(tid & 0x3fffffff);
+        /* The pthread descriptor precedes TP; tid sits at TP - AOT_TID_OFFSET.
+         * Recursive mutexes require a nonzero thread ID. */
+        *(uint32_t *)(tp-AOT_TID_OFFSET)=(uint32_t)(tid & 0x3fffffff);
         /* The original glibc initializer fills its own ctype TLS slots. */
         g___ctype_init();
     }
@@ -67,6 +74,7 @@ void aot_import__dl_allocate_tls(void) { __builtin_trap(); }
 void aot_import__dl_allocate_tls_init(void) { __builtin_trap(); }
 void aot_import__dl_rtld_di_serinfo(void) { __builtin_trap(); }
 void aot_import___nptl_change_stack_perm(void) { __builtin_trap(); }
+__attribute__((noreturn)) void aot_import__dl_fatal_printf(const char *fmt, ...) { (void)fmt; __builtin_trap(); }
 
 __attribute__((constructor)) static void aot_initialize(void) {
     *(uintptr_t *)(aot_import__rtld_global_ro+24) = 16384;

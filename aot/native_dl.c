@@ -12,9 +12,8 @@ static const char *const aot_module_sonames[] = {AOT_MODULE_SONAMES};
 extern int *g___errno_location(void);
 static int aot_dlopen_flags(int flags) {
     const int supported=1|2|4|8|0x100|0x1000;
-    int mode = flags & 3;
-    if ((flags & ~supported) || (mode != 1 && mode != 2 && !(mode == 0 && (flags & 4)))) return -1;
-    int native=(mode == 2) ? RTLD_NOW : RTLD_LAZY;
+    if ((flags & ~supported) || ((flags & 3)!=1 && (flags & 3)!=2)) return -1;
+    int native=(flags & 2) ? RTLD_NOW : RTLD_LAZY;
     native |= (flags & 0x100) ? RTLD_GLOBAL : RTLD_LOCAL;
     if (flags & 4) native |= RTLD_NOLOAD;
     if (flags & 0x1000) native |= RTLD_NODELETE;

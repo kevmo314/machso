@@ -63,6 +63,8 @@ class Resolver:
                 result = op.imm & mask
             else:
                 raise ValueError('unsupported resolver operand')
+            if op.ext:
+                raise ValueError(f'unsupported IFUNC operand extension {op.ext}')
             shift = op.shift.value
             if shift:
                 stype = op.shift.type
@@ -140,6 +142,8 @@ class Resolver:
             if mnemonic in ('adrp', 'adr'):
                 put(ops[0].reg, ops[1].imm)
             elif mnemonic in ('ldr', 'ldrb', 'ldrh', 'ldrsw'):
+                if ins.writeback:
+                    raise ValueError(f'unsupported IFUNC writeback load at {pc:#x}: {mnemonic} {ins.op_str}')
                 mem = ops[1].mem
                 if ops[1].type != ARM64_OP_MEM or mem.index:
                     raise ValueError('unsupported IFUNC indexed load')

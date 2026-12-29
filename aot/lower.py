@@ -23,7 +23,7 @@ OPERATIONS = {
     98: 'aot_futex(a,b,c,d,e,f)',
     172: 'getpid()', 173: 'getppid()', 174: 'getuid()', 175: 'geteuid()',
     176: 'getgid()', 177: 'getegid()',
-    178: '*(uint32_t *)((unsigned char *)aot_thread_pointer()-0x670)',
+    178: '*(uint32_t *)((unsigned char *)aot_thread_pointer()-AOT_TID_OFFSET)',
     214: 'aot_brk(a)',
     215: 'aot_result(munmap((void *)a,(size_t)b))',
     222: 'aot_mmap(a,b,c,d,e,f)',
@@ -39,8 +39,59 @@ ARITIES = {23:1,49:1,50:1,56:4,57:1,62:3,63:3,64:3,65:3,66:3,67:4,68:4,
            176:0,177:0,178:0,214:1,215:2,222:6,226:3,261:4,278:3}
 
 
-def emit_native(directory, manifest, tunables=None, core_initializers=None):
+PROVIDED_LOADER_IMPORTS = {
+    '__stack_chk_guard', '__pointer_chk_guard', '_rtld_global_ro', '_rtld_global',
+    '_dl_argv', '__libc_enable_secure', '__libc_stack_end',
+    '__rseq_offset', '__rseq_size', '__rseq_flags',
+    '__tls_get_addr', '__tunable_get_val', '__tunable_is_initialized',
+    '_dl_audit_preinit', '_dl_find_dso_for_object', '_dl_catch_exception',
+    '_dl_signal_error', '_dl_signal_exception', '_dl_audit_symbind_alt',
+    '_dl_deallocate_tls', '_dl_allocate_tls', '_dl_allocate_tls_init',
+    '_dl_rtld_di_serinfo', '__nptl_change_stack_perm', '_dl_fatal_printf',
+}
+
+
+def extract_tid_offset(elf):
+    """Derive TP - &pthread.tid directly from glibc's pthread_self and pthread_mutex_lock."""
+    from capstone import Cs, CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN
+    from capstone.arm64 import ARM64_OP_IMM, ARM64_OP_MEM
+    cs = Cs(CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN)
+    cs.detail = True
+
+    def find_sym(name):
+        return next((s for s in elf.symbols if s['name'] == name and s['shndx'] and not s['version_hidden']), None)
+
+    self_sym = find_sym('pthread_self')
+    lock_sym = find_sym('pthread_mutex_lock')
+    if not self_sym or not lock_sym:
+        raise ValueError('glibc bootstrap requires pthread_self and pthread_mutex_lock to derive tid offset')
+    desc_size = None
+    tp_reg = None
+    for ins in cs.disasm(elf.read(self_sym['value'], min(self_sym['size'] or 64, 64)), self_sym['value']):
+        if ins.mnemonic == 'mrs' and 'tpidr_el0' in ins.op_str:
+            tp_reg = ins.operands[0].reg
+        elif tp_reg is not None and ins.mnemonic == 'sub' and len(ins.operands) == 3 and ins.operands[1].reg == tp_reg and ins.operands[2].type == ARM64_OP_IMM:
+            desc_size = ins.operands[2].imm
+            break
+    tid_member = None
+    lock_tp_reg = None
+    desc_reg = None
+    for ins in cs.disasm(elf.read(lock_sym['value'], min(lock_sym['size'] or 128, 128)), lock_sym['value']):
+        if ins.mnemonic == 'mrs' and 'tpidr_el0' in ins.op_str:
+            lock_tp_reg = ins.operands[0].reg
+        elif lock_tp_reg is not None and ins.mnemonic == 'sub' and len(ins.operands) == 3 and ins.operands[1].reg == lock_tp_reg and ins.operands[2].type == ARM64_OP_IMM and ins.operands[2].imm == desc_size:
+            desc_reg = ins.operands[0].reg
+        elif desc_reg is not None and ins.mnemonic == 'ldr' and ins.operands[1].type == ARM64_OP_MEM and ins.operands[1].mem.base == desc_reg and cs.reg_name(ins.operands[0].reg).startswith('w'):
+            tid_member = ins.operands[1].mem.disp
+            break
+    if desc_size is None or tid_member is None or not (0 < tid_member < desc_size <= 0x1000):
+        raise ValueError(f'unsupported glibc pthread descriptor layout (desc_size={desc_size}, tid_member={tid_member})')
+    return desc_size - tid_member
+
+
+def emit_native(directory, manifest, tunables=None, core_initializers=None, tid_offset=0x670):
     template = Path(__file__).with_name('native.c').read_text()
+    template = f'#define AOT_TID_OFFSET {hex(tid_offset)}\n' + template
     template = template.replace('/* AOT_FUTEX_CODE */', Path(__file__).with_name('native_futex.c').read_text())
     init_count = len(manifest.get('initializers', ())) if core_initializers is None else core_initializers
     init_decls = '\n'.join(f'extern void aot_original_init_{i}(int, char **, char **);' for i in range(init_count))

@@ -38,20 +38,20 @@ def exports(data):
     if not trie:
         return command, start, size, result
 
-    stack = [(0, '')]
+    stack = [(0, b'')]
     while stack:
         offset, prefix = stack.pop()
         length, pos = read_uleb(trie, offset)
         terminal = trie[pos:pos+length]
         if terminal:
-            result[prefix] = terminal
+            result[prefix.decode()] = terminal
         pos += length
         count = trie[pos]
         pos += 1
         children = []
         for _ in range(count):
             end = trie.index(0, pos)
-            edge = trie[pos:end].decode()
+            edge = trie[pos:end]
             child, pos = read_uleb(trie, end+1)
             children.append((child, prefix+edge))
         stack.extend(reversed(children))

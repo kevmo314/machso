@@ -78,7 +78,7 @@ def scan(elf):
                 if not is_tls:
                     sites.append(record)
         if (mnemonic == 'b' or mnemonic.startswith(('b.', 'bl', 'br')) or
-                mnemonic in ('ret', 'retaa', 'retab', 'eret', 'cbz', 'cbnz', 'tbz', 'tbnz')):
+                mnemonic in ('bti', 'ret', 'retaa', 'retab', 'eret', 'cbz', 'cbnz', 'tbz', 'tbnz')):
             number = None
     return sites, x18
 
@@ -148,8 +148,11 @@ def lower_x18(site):
         lines += [prefix+f'Laot_take_{address:x}', *restore_frame(), f'b Lelf_{address+4:x}',
                   f'Laot_take_{address:x}:', *restore_frame(), f'b Lelf_{destination:x}']
         return lines, {destination}
-    if 'sp' in site['writes']:
-        raise ValueError(f'unsupported x18 instruction modifying sp at {address:#x}: {instruction}')
+    if any(r in ('sp', 'wsp') for r in site['writes']) or re.search(r'\bwsp\b', instruction):
+        raise ValueError(f'unsupported x18 instruction using/modifying sp/wsp at {address:#x}: {instruction}')
+    if (mnemonic in ('ldr', 'ldrsw', 'prfm') and '[' not in instruction) or mnemonic.startswith((
+            'swp', 'cas', 'ldadd', 'ldclr', 'ldeor', 'ldset', 'ldsmax', 'ldsmin', 'ldumax', 'ldumin')):
+        raise ValueError(f'unsupported x18 instruction at {address:#x}: {instruction}')
     targets = set()
     if mnemonic == 'adr':
         destination = int(rewritten.rsplit('#', 1)[1], 16)

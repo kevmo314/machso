@@ -5,7 +5,7 @@ from pathlib import Path
 from machso import align
 from aot.graph import Graph, exported
 from aot.emit import emit, scan, save_frame, restore_frame, lower_x18, ELF_BASE
-from aot.lower import emit_native
+from aot.lower import emit_native, extract_tid_offset, PROVIDED_LOADER_IMPORTS
 
 
 @dataclass
@@ -178,6 +178,8 @@ class Bundle:
                                 plan.imports[index] = label
                                 self.native_bridges[label] = (symbol['name'], signature)
                         elif owner.intrinsic:
+                            if symbol['name'] not in PROVIDED_LOADER_IMPORTS:
+                                raise ValueError(f'{node.name}: unsupported glibc loader import {symbol["name"]}')
                             plan.imports[index] = '_aot_import_'+symbol['name']
                         else:
                             plan.imports[index] = owner.symbol_name(definition_index)
@@ -228,8 +230,11 @@ class Bundle:
                            any(s['name']=='__tunable_get_val' and s['shndx'] for s in node.elf.symbols)), None)
             if loader is None:
                 raise ValueError('glibc bootstrap requires its matching loader binary for tunable defaults')
+            tid_offset = extract_tid_offset(self.core.elf)
             report = emit_native(directory, report, extract(loader.elf),
-                                 core_initializers=len(components[self.core.index]['initializers']))
+                                 core_initializers=len(components[self.core.index]['initializers']),
+                                 tid_offset=tid_offset)
+            report['tid_offset'] = tid_offset
             native = (directory/'native.c').read_text()
             # Generate static module access from the TLS plan, without a loader.
             native = native.replace('if (index[0] != 1) __builtin_trap();\n    return (unsigned char *)aot_thread_pointer()+16+index[1];',
