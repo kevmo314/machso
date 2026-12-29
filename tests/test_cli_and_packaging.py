@@ -115,7 +115,7 @@ class TestCliAndPackaging(unittest.TestCase):
 
     def test_release_workflow_prerelease_pattern(self):
         workflow_path = ROOT / '.github/workflows/release.yml'
-        if not workflow_path.is_file():
+        if not workflow_path.is_file() and not (ROOT / '.git').exists():
             self.skipTest('release workflow not present in unpacked sdist')
         workflow = workflow_path.read_text()
         match = re.search(r"stable_re = r'([^']+)'", workflow)

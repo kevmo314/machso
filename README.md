@@ -139,13 +139,16 @@ translate back to native entries. Unannotated exports retain their original ABI.
   `OSXSAVE` is active (falling back to SSE `movdqa` otherwise), Linux x86-64
   syscall lowering, x86-64 IFUNC resolution, and native ABI bridges. Sites in
   unredirectable `<5-byte` basic blocks fail explicitly.
-- **Linux ABI coverage:** Lowers ~85+ common Linux syscalls across ARM64 and
+- **Linux ABI coverage:** Lowers ~90+ common Linux syscalls across ARM64 and
   x86-64 (files, directories/`getdents64`, `stat`/`statx`/`statfs`, `poll`/`ppoll`,
   `ioctl` TTY/socket helpers, `utimensat`, `flock`, `madvise`, `futex`, clocks,
   signals/`rt_sigprocmask`, `rlimit`/`rusage`/`sysinfo`/`sched_getaffinity`,
-  `prctl`, and memory management). Unsupported syscalls return `ENOSYS`, and
-  some dynamic-loader hooks remain trap stubs. Successful conversion does not
-  guarantee that every exported function works.
+  `prctl`, and memory management). Unsupported syscalls and Darwin-incompatible
+  operations (`madvise(MADV_DONTNEED)`, `ppoll` with a non-NULL signal mask,
+  `prctl(PR_SET_DUMPABLE)`) return `ENOSYS`; `rt_sigprocmask` translates standard
+  signals 1–31 (not real-time signals 32–64), `tkill`/`tgkill` target only the
+  calling thread, and some dynamic-loader hooks remain trap stubs. Successful
+  conversion does not guarantee that every exported function works.
 
 ## Testing and Releases
 

@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from aot.emit import Cs, scan
-from aot.lower import ARITIES, OPERATIONS
+from aot.lower import ARITIES, ARITIES_X86_64, OPERATIONS, OPERATIONS_X86_64
 from aot.ubuntu import UbuntuDependencies
 from machso import ELF
 
@@ -21,12 +21,17 @@ ROOT = Path(__file__).resolve().parents[1]
 class PerfAndSyscallsTests(unittest.TestCase):
     def test_operations_and_arities_keys_match(self):
         self.assertEqual(set(OPERATIONS), set(ARITIES))
-        for number in (17, 24, 25, 34, 35, 38, 46, 48, 59, 78, 79, 80, 96, 101, 114, 115, 124, 160, 166, 276, 439):
+        self.assertEqual(set(OPERATIONS_X86_64), set(ARITIES_X86_64))
+        for number in (17, 24, 25, 34, 35, 38, 46, 48, 59, 78, 79, 80, 96, 101, 114, 115, 124, 160, 163, 164, 166, 276, 439):
             self.assertIn(number, OPERATIONS)
         self.assertEqual(ARITIES[48], 3)
         self.assertEqual(OPERATIONS[48], 'aot_faccessat(a,b,c,0)')
         self.assertEqual(ARITIES[439], 4)
         self.assertEqual(OPERATIONS[439], 'aot_faccessat(a,b,c,d)')
+        self.assertEqual(OPERATIONS[163], 'aot_getrlimit(a,b)')
+        self.assertEqual(OPERATIONS[164], 'aot_setrlimit(a,b)')
+        self.assertEqual(OPERATIONS_X86_64[97], 'aot_getrlimit(a,b)')
+        self.assertEqual(OPERATIONS_X86_64[160], 'aot_setrlimit(a,b)')
 
     def test_peek_machine_matches_full_parse(self):
         self.assertEqual(ELF.peek_machine(ROOT / 'tests/libtest.aarch64.so'), 183)
@@ -136,6 +141,7 @@ class PerfAndSyscallsTests(unittest.TestCase):
 #include <unistd.h>
 #ifdef __APPLE__
 #include <dlfcn.h>
+#include <mach/mach.h>
 #include <sys/mount.h>
 #include <sys/sysctl.h>
 extern ssize_t __getdirentries64(int fd, void *buf, size_t bufsize, off_t *position);
@@ -240,10 +246,16 @@ int main(void) {{
     struct linux_statx stx;
     assert(aot_statx(0xffffff9cL, (long)"/", 0x800, 0x7ff, (long)&stx) == 0);
     assert(S_ISDIR(stx.stx_mode) && (stx.stx_mask & 0x7ffU) == 0x7ffU);
+    assert(aot_linux_makedev(stx.stx_dev_major, stx.stx_dev_minor) == st.st_dev);
+    assert(aot_statx(0xffffff9cL, (long)"/", 0x6000, 0x7ff, (long)&stx) == -22);
+    assert(aot_statx(0xffffff9cL, (long)"/", 0, 0x80000000L, (long)&stx) == -22);
     assert(aot_statx(0xffffff9cL, (long)"", 0x1000, 0x7ff, (long)&stx) == 0);
     assert(S_ISDIR(stx.stx_mode));
     struct linux_statfs sfs;
     assert(aot_statfs((long)"/", (long)&sfs) == 0 && sfs.f_bsize > 0);
+#ifdef __APPLE__
+    assert((sfs.f_flags & 0x20) == 0x20); /* ST_VALID */
+#endif
 
     char fpath[] = "/tmp/machso_abi_file_XXXXXX";
     int tfd = mkstemp(fpath);
@@ -255,39 +267,156 @@ int main(void) {{
     assert(aot_fchmodat(0xffffff9cL, (long)fpath, 0600, 0) == 0);
     struct linux_timespec ut[2] = {{{{1700000000, 0}}, {{0, 0x3ffffffeL}}}};
     assert(aot_utimensat(tfd, 0, (long)ut, 0) == 0);
+    assert(aot_utimensat(tfd, (long)"", (long)ut, 0x1000) == 0); /* AT_EMPTY_PATH */
+    assert(aot_utimensat(0xffffff9cL, 0, 0, 0) == -14); /* NULL path + AT_FDCWD -> EFAULT */
+    struct linux_timespec both_omit[2] = {{{{0, 0x3ffffffeL}}, {{0, 0x3ffffffeL}}}};
+    assert(aot_utimensat(-1, (long)"/nonexistent/path/utimensat", (long)both_omit, 0) == 0);
     assert(aot_ioctl(tfd, 0x5451, 0) == 0); /* FIOCLEX */
     assert(aot_fcntl(tfd, 1, 0) == FD_CLOEXEC);
     assert(aot_ioctl(tfd, 0x5450, 0) == 0); /* FIONCLEX */
     assert(aot_fcntl(tfd, 1, 0) == 0);
     assert(aot_ioctl(tfd, 0x5401, (long)&sfs) == -25); /* TCGETS on regular file -> ENOTTY */
-    close(tfd);
+    assert(aot_ioctl(tfd, 0x802c542aU, (long)&sfs) == -25); /* TCGETS2 on regular file -> ENOTTY */
+    assert(aot_ioctl(tfd, 0x12345678U, 0) == -25); /* unknown ioctl on valid fd -> ENOTTY */
+    assert(aot_ioctl(999999, 0x12345678U, 0) == -9); /* unknown ioctl on bad fd -> EBADF */
+    char dent_buf[64];
+    assert(aot_getdents64(tfd, (long)dent_buf, sizeof(dent_buf)) == -20); /* ENOTDIR */
+    aot_close(tfd);
     unlink(fpath);
 
-    /* poll, ppoll, ioctl FIONREAD on a pipe */
+    /* termios flag, baud, and c_cc translation */
+    struct termios raw_t;
+    memset(&raw_t, 0, sizeof(raw_t));
+    raw_t.c_iflag = ICRNL | IXON | IXOFF;
+    raw_t.c_oflag = OPOST | ONLCR;
+    raw_t.c_cflag = CS8 | CREAD | CLOCAL;
+    raw_t.c_lflag = ISIG | ICANON | ECHO | IEXTEN;
+    raw_t.c_cc[VINTR] = 3;
+#ifdef _POSIX_VDISABLE
+    raw_t.c_cc[VQUIT] = _POSIX_VDISABLE;
+#endif
+    raw_t.c_cc[VEOF] = 4;
+    raw_t.c_cc[VTIME] = 5;
+    raw_t.c_cc[VMIN] = 1;
+    cfsetispeed(&raw_t, B115200);
+    cfsetospeed(&raw_t, B115200);
+    struct linux_termios2 lt2;
+    aot_fill_linux_termios(&raw_t, &lt2);
+    assert(lt2.c_iflag == (0x100U | 0x400U | 0x1000U));
+    assert(lt2.c_oflag == (0x1U | 0x4U));
+    assert((lt2.c_cflag & 0xfffU) == (0x30U | 0x80U | 0x800U | 0x2U));
+    assert((lt2.c_cflag & 0x100fU) == 0x1002U);
+    assert(lt2.c_lflag == (0x1U | 0x2U | 0x8U | 0x8000U));
+    assert(lt2.c_ispeed == 115200U && lt2.c_ospeed == 115200U);
+    assert(lt2.c_cc[0] == 3 && lt2.c_cc[1] == 0 && lt2.c_cc[4] == 4 && lt2.c_cc[5] == 5 && lt2.c_cc[6] == 1);
+
+    /* poll (negative timeout + POLLWRNORM), ppoll (timeout writeback + sigmask ENOSYS) */
     int pfds[2] = {{-1, -1}};
     assert(aot_pipe2((long)pfds, 02000000) == 0);
     assert(write(pfds[1], "hi", 2) == 2);
     int avail = 0;
     assert(aot_ioctl(pfds[0], 0x541b, (long)&avail) == 0 && avail == 2);
     struct linux_pollfd pfd = {{pfds[0], 0x001, 0}};
-    assert(aot_poll((long)&pfd, 1, 100) == 1 && (pfd.revents & 0x001));
-    struct linux_timespec pto = {{0, 1000000}};
+    assert(aot_poll((long)&pfd, 1, -5) == 1 && (pfd.revents & 0x001));
+    struct linux_pollfd wpfd = {{pfds[1], 0x100, 0}}; /* POLLWRNORM only */
+    assert(aot_poll((long)&wpfd, 1, 100) == 1 && wpfd.revents == 0x100);
+    struct linux_timespec pto = {{0, 50000000}};
     pfd.revents = 0;
     assert(aot_ppoll((long)&pfd, 1, (long)&pto, 0, 8) == 1 && (pfd.revents & 0x001));
-    close(pfds[0]); close(pfds[1]);
+    assert(pto.seconds == 0 && pto.nanoseconds <= 50000000L);
+    uint64_t dummy_mask = 0;
+    assert(aot_ppoll((long)&pfd, 1, (long)&pto, (long)&dummy_mask, 8) == -38);
+    assert(aot_ppoll((long)&pfd, 1, (long)&pto, (long)&dummy_mask, 4) == -22);
+    aot_close(pfds[0]); aot_close(pfds[1]);
 
-    /* getrusage, sysinfo, sched_getaffinity, getpriority, prctl, rt_sigprocmask, kill(0) */
+#ifdef __APPLE__
+    /* getdents64 small buffer + monotonic logical offsets + lseek resume on APFS */
+    char dpath[] = "/tmp/machso_getdents_XXXXXX";
+    assert(mkdtemp(dpath) != NULL);
+    for (int i = 0; i < 6; i++) {{
+        char child[512];
+        snprintf(child, sizeof(child), "%s/f%d", dpath, i);
+        int cfd = open(child, O_CREAT | O_WRONLY, 0600);
+        assert(cfd >= 0);
+        close(cfd);
+    }}
+    int dfd = open(dpath, O_RDONLY | O_DIRECTORY);
+    assert(dfd >= 0);
+    int seen = 0;
+    int64_t prev_off = 0, saved_off = 0;
+    char saved_next[64] = {{0}};
+    for (;;) {{
+        unsigned char tiny[32];
+        long got = aot_getdents64(dfd, (long)tiny, sizeof(tiny));
+        assert(got >= 0);
+        if (got == 0) break;
+        size_t pos = 0;
+        while (pos < (size_t)got) {{
+            int64_t d_off; uint16_t d_reclen;
+            memcpy(&d_off, tiny + pos + 8, 8);
+            memcpy(&d_reclen, tiny + pos + 16, 2);
+            const char *name = (const char *)(tiny + pos + 19);
+            assert(d_off > prev_off);
+            prev_off = d_off;
+            if (seen == 3) saved_off = d_off;
+            if (seen == 4) snprintf(saved_next, sizeof(saved_next), "%s", name);
+            seen++;
+            pos += d_reclen;
+        }}
+    }}
+    assert(seen == 8 && saved_off > 0 && saved_next[0] != 0);
+    assert(aot_lseek(dfd, saved_off, SEEK_SET) == saved_off);
+    unsigned char resume_buf[512];
+    long rgot = aot_getdents64(dfd, (long)resume_buf, sizeof(resume_buf));
+    assert(rgot > 0);
+    assert(strcmp((const char *)(resume_buf + 19), saved_next) == 0);
+    assert(aot_lseek(dfd, 0, SEEK_SET) == 0);
+    int rseen = 0;
+    for (;;) {{
+        long got = aot_getdents64(dfd, (long)resume_buf, sizeof(resume_buf));
+        assert(got >= 0);
+        if (got == 0) break;
+        size_t pos = 0;
+        while (pos < (size_t)got) {{
+            uint16_t d_reclen;
+            memcpy(&d_reclen, resume_buf + pos + 16, 2);
+            rseen++;
+            pos += d_reclen;
+        }}
+    }}
+    assert(rseen == 8);
+    aot_close(dfd);
+    for (int i = 0; i < 6; i++) {{
+        char child[512];
+        snprintf(child, sizeof(child), "%s/f%d", dpath, i);
+        unlink(child);
+    }}
+    rmdir(dpath);
+#endif
+
+    /* madvise(MADV_DONTNEED), getrlimit/setrlimit, getrusage(0xffffffff), sysinfo, sched_getaffinity, prctl */
+    assert(aot_madvise(0, 4096, 4) == -38);
+    uint64_t rl[2] = {{0, 0}};
+    assert(aot_getrlimit(7, 0) == -14);
+    assert(aot_setrlimit(7, 0) == -14);
+    assert(aot_getrlimit(7, (long)rl) == 0 && rl[0] > 0);
     struct linux_rusage ru;
     assert(aot_getrusage(0, (long)&ru) == 0);
+    assert(aot_getrusage(0xffffffffL, (long)&ru) == 0); /* zero-extended RUSAGE_CHILDREN */
     assert(aot_getrusage(99, (long)&ru) == -22);
     struct linux_sysinfo si;
     assert(aot_sysinfo((long)&si) == 0 && si.mem_unit == 1);
-    unsigned long mask[2] = {{0, 0}};
+    unsigned long mask[4] = {{0, 0xdeadbeefUL, 0xdeadbeefUL, 0xdeadbeefUL}};
+    assert(aot_sched_getaffinity(0, 0, (long)mask) == -22);
+    assert(aot_sched_getaffinity(0, 4, (long)mask) == -22);
     long aff = aot_sched_getaffinity(0, sizeof(mask), (long)mask);
     assert(aff >= (long)sizeof(unsigned long) && (mask[0] & 1UL) == 1UL);
+    if ((size_t)aff < sizeof(mask)) assert(mask[aff / (long)sizeof(unsigned long)] == 0xdeadbeefUL);
     long prio = aot_getpriority(0, 0);
     assert(prio >= 1 && prio <= 40);
     assert(aot_prctl(3, 0, 0, 0, 0) == 1);
+    assert(aot_prctl(4, 0, 0, 0, 0) == -38);
+    assert(aot_prctl(4, 99, 0, 0, 0) == -22);
     uint64_t oldmask = 0, newmask = (UINT64_C(1) << (10 - 1)); /* Linux SIGUSR1 */
     assert(aot_rt_sigprocmask(0, (long)&newmask, (long)&oldmask, 8) == 0);
     uint64_t curmask = 0;
