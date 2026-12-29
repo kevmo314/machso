@@ -18,14 +18,20 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <crt_externs.h>
+#ifdef __APPLE__
+#include <dlfcn.h>
+#endif
 
 struct tlv { void *(*address)(struct tlv *); uintptr_t key, offset; };
 extern struct tlv aot_tls_descriptor;
+#ifndef AOT_STANDALONE_RUNTIME
 extern void g___ctype_init(void);
 extern unsigned char g___libc_single_threaded;
 extern unsigned char g___environ[];
+#endif
 /* AOT_CORE_INIT_DECLS */
 static _Thread_local int aot_thread_initialized;
+static _Thread_local uint32_t aot_thread_tid;
 
 uintptr_t aot_import___stack_chk_guard = 0x51a7603952b34800;
 uintptr_t aot_import___pointer_chk_guard = 0x91c57380ea2764bc;
@@ -37,32 +43,56 @@ void *aot_import___libc_stack_end;
 ptrdiff_t aot_import___rseq_offset = -0xf00;
 unsigned int aot_import___rseq_size;
 unsigned int aot_import___rseq_flags;
+#ifdef __x86_64__
+static uintptr_t auxiliary[] = {6, 4096, 16, 0, 26, 0, 0, 0};
+#else
 static uintptr_t auxiliary[] = {6, 16384, 16, 0, 26, 0, 0, 0};
+#endif
 
 #ifndef AOT_TID_OFFSET
 #define AOT_TID_OFFSET 0x670
 #endif
+#ifndef AOT_TLS_TP_OFFSET
+#define AOT_TLS_TP_OFFSET 0x1000
+#endif
 
 void *aot_thread_pointer(void) {
-    unsigned char *tp = (unsigned char *)aot_tls_descriptor.address(&aot_tls_descriptor)+0x1000;
+    unsigned char *tp = (unsigned char *)aot_tls_descriptor.address(&aot_tls_descriptor) + AOT_TLS_TP_OFFSET;
     if (!aot_thread_initialized) {
         aot_thread_initialized = 1;
         uint64_t tid;
-        if (pthread_main_np()) tid=(uint64_t)getpid();
+        if (pthread_main_np()) tid = (uint64_t)getpid();
         else {
-            pthread_threadid_np(NULL,&tid);
-            __atomic_store_n(&g___libc_single_threaded,0,__ATOMIC_RELAXED);
+            pthread_threadid_np(NULL, &tid);
+#ifndef AOT_STANDALONE_RUNTIME
+            __atomic_store_n(&g___libc_single_threaded, 0, __ATOMIC_RELAXED);
+#endif
         }
+        aot_thread_tid = (uint32_t)(tid & 0x3fffffff);
+#ifdef __x86_64__
+        /* Variant II x86-64 TCB: %fs:0 is the TP self-pointer, %fs:0x28 is the
+         * stack protector canary, and %fs:0x30 is the pointer guard. */
+        *(void **)tp = tp;
+        *(uintptr_t *)(tp + 0x28) = aot_import___stack_chk_guard;
+        *(uintptr_t *)(tp + 0x30) = aot_import___pointer_chk_guard;
+#else
         /* The pthread descriptor precedes TP; tid sits at TP - AOT_TID_OFFSET.
          * Recursive mutexes require a nonzero thread ID. Mark rseq cpu_id as
          * uninitialized (-1) in unused pre-TCB space (clear of x18 at -0x1000
          * and struct pthread above -0x800) so glibc takes its fallback path. */
-        *(uint32_t *)(tp-AOT_TID_OFFSET)=(uint32_t)(tid & 0x3fffffff);
-        *(int32_t *)(tp-0xf00+4)=-1;
+        *(uint32_t *)(tp - AOT_TID_OFFSET) = aot_thread_tid;
+        *(int32_t *)(tp - 0xf00 + 4) = -1;
+#endif
+#ifndef AOT_STANDALONE_RUNTIME
         /* The original glibc initializer fills its own ctype TLS slots. */
         g___ctype_init();
+#endif
     }
     return tp;
+}
+static uint32_t aot_current_tid(void) {
+    aot_thread_pointer();
+    return aot_thread_tid;
 }
 void *aot_import___tls_get_addr(const uintptr_t *index) {
     if (index[0] != 1) __builtin_trap();
@@ -86,15 +116,22 @@ void aot_import___nptl_change_stack_perm(void) { __builtin_trap(); }
 __attribute__((noreturn)) void aot_import__dl_fatal_printf(const char *fmt, ...) { (void)fmt; __builtin_trap(); }
 
 __attribute__((constructor)) static void aot_initialize(void) {
+#ifdef __x86_64__
+    *(uintptr_t *)(aot_import__rtld_global_ro+24) = 4096;
+#else
     *(uintptr_t *)(aot_import__rtld_global_ro+24) = 16384;
+#endif
     *(uintptr_t *)(aot_import__rtld_global_ro+104) = (uintptr_t)auxiliary;
     *(uint32_t *)(aot_import__rtld_global_ro+120) = 64;
     aot_import__dl_argv = *_NSGetArgv();
+#ifndef AOT_STANDALONE_RUNTIME
     *(char ***)g___environ = *_NSGetEnviron();
     g___libc_single_threaded = 1;
+#endif
     aot_thread_pointer();
     int argc = *_NSGetArgc();
     char **argv = *_NSGetArgv(), **env = *_NSGetEnviron();
+    (void)argc; (void)argv; (void)env;
 /* AOT_CORE_INIT_CALLS */
 /* BUNDLE_INIT */
 }
@@ -130,8 +167,13 @@ static int aot_dirfd(long dir) {
     return (int)dir == -100 ? AT_FDCWD : (int)dir;
 }
 static int aot_open_flags(int flags) {
+#ifdef __x86_64__
+    /* Linux x86-64 fcntl bit values (O_DIRECTORY=0200000, O_NOFOLLOW=0400000, O_LARGEFILE=0100000). */
+    const int supported = 3|0100|0200|0400|01000|02000|04000|0100000|0200000|0400000|02000000;
+#else
     /* Linux AArch64 fcntl bit values (asm-generic/fcntl.h + arch/arm64). */
     const int supported = 3|0100|0200|0400|01000|02000|04000|040000|0100000|0400000|02000000;
+#endif
     if ((flags & ~supported) || (flags & 3) == 3) return -1;
     int native = flags & 3;
     if (flags & 0100) native |= O_CREAT;
@@ -140,9 +182,14 @@ static int aot_open_flags(int flags) {
     if (flags & 01000) native |= O_TRUNC;
     if (flags & 02000) native |= O_APPEND;
     if (flags & 04000) native |= O_NONBLOCK;
+#ifdef __x86_64__
+    if (flags & 0200000) native |= O_DIRECTORY;
+    if (flags & 0400000) native |= O_NOFOLLOW;
+#else
     if (flags & 040000) native |= O_DIRECTORY;
     if (flags & 0100000) native |= O_NOFOLLOW;
     /* 0400000 is Linux arm64 O_LARGEFILE, a no-op on 64-bit platforms. */
+#endif
     if (flags & 02000000) native |= O_CLOEXEC;
     return native;
 }
@@ -221,6 +268,29 @@ static long aot_pipe2(long fds_ptr, long flags) {
     ((int *)fds_ptr)[1] = fds[1];
     return 0;
 }
+#ifdef __x86_64__
+struct linux_stat {
+    uint64_t st_dev;
+    uint64_t st_ino;
+    uint64_t st_nlink;
+    uint32_t st_mode;
+    uint32_t st_uid;
+    uint32_t st_gid;
+    uint32_t pad0;
+    uint64_t st_rdev;
+    int64_t  st_size;
+    int64_t  st_blksize;
+    int64_t  st_blocks;
+    int64_t  st_atime_s;
+    int64_t  st_atime_ns;
+    int64_t  st_mtime_s;
+    int64_t  st_mtime_ns;
+    int64_t  st_ctime_s;
+    int64_t  st_ctime_ns;
+    int64_t  pad1[3];
+};
+_Static_assert(sizeof(struct linux_stat) == 144, "x86-64 struct stat must be 144 bytes");
+#else
 struct linux_stat {
     uint64_t st_dev;
     uint64_t st_ino;
@@ -243,6 +313,7 @@ struct linux_stat {
     uint32_t pad3[2];
 };
 _Static_assert(sizeof(struct linux_stat) == 128, "AArch64 struct stat must be 128 bytes");
+#endif
 static void aot_fill_linux_stat(struct linux_stat *dst, const struct stat *src) {
     memset(dst, 0, sizeof(*dst));
     dst->st_dev = (uint64_t)src->st_dev;
@@ -489,33 +560,55 @@ static void aot_clear_tid_dtor(void *value) {
     aot_futex((long)tidptr, 1 | 0x80, 1, 0, 0, 0);
 }
 static void aot_clear_tid_init(void) {
+#ifdef __APPLE__
+    Dl_info self;
+    if (!dladdr((void *)&aot_clear_tid_init, &self) ||
+        !dlopen(self.dli_fname, RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE)) {
+        aot_clear_tid_ready = 0;
+        return;
+    }
+#endif
     aot_clear_tid_ready = pthread_key_create(&aot_clear_tid_key, aot_clear_tid_dtor) == 0;
 }
 static long aot_set_tid_address(long tidptr) {
     pthread_once(&aot_clear_tid_once, aot_clear_tid_init);
     if (aot_clear_tid_ready) pthread_setspecific(aot_clear_tid_key, (void *)tidptr);
-    return *(uint32_t *)((unsigned char *)aot_thread_pointer() - AOT_TID_OFFSET);
+    return aot_current_tid();
 }
 
+#ifndef AOT_STANDALONE_RUNTIME
+#include <stdarg.h>
+#define PUBLIC __attribute__((visibility("default")))
+#ifdef __x86_64__
+/* On x86-64, Linux and Darwin both use the System V AMD64 va_list ABI. */
+extern int aot_linux_vsnprintf(char *,size_t,const char *,va_list);
+extern int aot_linux_vfprintf(void *,const char *,va_list);
+extern void *g_stdout;
+PUBLIC int g_vsnprintf(char *buffer,size_t size,const char *format,va_list args) {
+    return aot_linux_vsnprintf(buffer,size,format,args);
+}
+PUBLIC int g_vfprintf(void *file,const char *format,va_list args) {
+    return aot_linux_vfprintf(file,format,args);
+}
+#else
 /* Native callers put arm64 varargs on the stack. The original glibc va_arg
  * implementation can consume those scalar slots through its overflow area. */
-#include <stdarg.h>
 struct linux_va_list { void *stack, *gr_top, *vr_top; int gr_offs, vr_offs; };
 extern int aot_linux_vsnprintf(char *,size_t,const char *,struct linux_va_list *);
 extern int aot_linux_vfprintf(void *,const char *,struct linux_va_list *);
 extern void *g_stdout;
-#define PUBLIC __attribute__((visibility("default")))
 PUBLIC int g_vsnprintf(char *buffer,size_t size,const char *format,va_list args) {
     struct linux_va_list ap = {(void *)args,NULL,NULL,0,0};
     return aot_linux_vsnprintf(buffer,size,format,&ap);
 }
-PUBLIC int g_snprintf(char *buffer,size_t size,const char *format,...) {
-    va_list args; va_start(args,format);
-    int result=g_vsnprintf(buffer,size,format,args); va_end(args); return result;
-}
 PUBLIC int g_vfprintf(void *file,const char *format,va_list args) {
     struct linux_va_list ap = {(void *)args,NULL,NULL,0,0};
     return aot_linux_vfprintf(file,format,&ap);
+}
+#endif
+PUBLIC int g_snprintf(char *buffer,size_t size,const char *format,...) {
+    va_list args; va_start(args,format);
+    int result=g_vsnprintf(buffer,size,format,args); va_end(args); return result;
 }
 PUBLIC int g_fprintf(void *file,const char *format,...) {
     va_list args; va_start(args,format);
@@ -539,3 +632,4 @@ PUBLIC int g___fprintf_chk(void *file,int flag,const char *format,...) {
     (void)flag; va_list args; va_start(args,format);
     int result=g_vfprintf(file,format,args); va_end(args); return result;
 }
+#endif

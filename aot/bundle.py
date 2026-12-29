@@ -20,7 +20,9 @@ class Plan:
     module_id: int = 0
     tls_offset: int = 16
     tls_padding: int = 0
+    tls_tail_padding: int = 0
     first_tls: bool = False
+    last_tls: bool = False
     tls_alignment: int = 16
     tls_symbols: dict = field(default_factory=dict)
     tls_dtprel: dict = field(default_factory=dict)
@@ -32,6 +34,20 @@ class Plan:
     thunk_address: int = 0
     thunks: list = field(default_factory=list)
     site_thunks: dict = field(default_factory=dict)
+
+
+def trampoline_layout_x86_64(start, extent, windows, identifier):
+    """Reserve a nearby prefix trampoline segment within x86-64 rel32 (±2 GiB) reach."""
+    # Each lowered window takes at most ~1 KiB of trampoline code.
+    size = align(64 + sum(max(256, 1024 * len(w['items'])) for w in windows), 0x1000)
+    extent = align(extent, 0x1000)
+    image_base = start + size
+    for window in windows:
+        origin = image_base + window['address'] + 5
+        if start - origin < -(1 << 31) or start + size - origin >= (1 << 31):
+            raise ValueError('patch sites exceed the x86-64 rel32 trampoline branch range')
+    thunks = [{'segment': f'__{identifier.upper()}T', 'address': start, 'size': size, 'sites': list(windows)}]
+    return image_base, thunks, image_base + extent
 
 
 def trampoline_layout(start, extent, sites, identifier):
@@ -84,8 +100,11 @@ class Bundle:
     def __init__(self, source, library_paths=(), additional_roots=(), native_providers=(), dependency_provider=None,
                  export_interface=None):
         self.graph = Graph(source, library_paths, additional_roots, native_providers, dependency_provider)
-        if self.graph.root.elf.machine != 183:
-            raise ValueError('native bundle backend requires ARM64 ELF; x86-64 needs a different code-generation backend')
+        self.machine = self.graph.root.elf.machine
+        self.architecture = self.graph.root.elf.architecture
+        if self.machine not in (183, 62):
+            raise ValueError(f'unsupported ELF machine {self.machine}; expected ARM64 (183) or x86-64 (62)')
+        self.page_size = 0x4000 if self.machine == 183 else 0x1000
         if self.graph.missing:
             names = [f'{n.name}:{s["name"]}@{s["version"]}' for n, s in self.graph.missing]
             raise ValueError('unresolved required symbols: '+', '.join(names))
@@ -100,15 +119,24 @@ class Bundle:
         base = ELF_BASE
         for node in self.link_order:
             names = [f'__{node.identifier.upper()}L{i}' for i in range(len(node.elf.loads))]
-            sites, x18 = scan(node.elf)
-            # Reserve a nearby executable region before each ELF image. Large
-            # read-only GPU blobs can make a LOAD hundreds of MB wide even
-            # though CPU code and its branch sites fit within ARM64 B26 reach.
             extent = max(p[3]+p[6] for p in node.elf.loads)
-            try:
-                image_base, thunks, end = trampoline_layout(base, extent, sites, node.identifier)
-            except ValueError as error:
-                raise ValueError(f'{node.name}: {error}') from error
+            if self.machine == 62:
+                from aot.emit_x86_64 import scan_x86_64
+                sites, _, _ = scan_x86_64(node.elf)
+                x18 = []
+                try:
+                    image_base, thunks, end = trampoline_layout_x86_64(base, extent, sites, node.identifier)
+                except ValueError as error:
+                    raise ValueError(f'{node.name}: {error}') from error
+            else:
+                sites, x18 = scan(node.elf)
+                # Reserve a nearby executable region before each ELF image. Large
+                # read-only GPU blobs can make a LOAD hundreds of MB wide even
+                # though CPU code and its branch sites fit within ARM64 B26 reach.
+                try:
+                    image_base, thunks, end = trampoline_layout(base, extent, sites, node.identifier)
+                except ValueError as error:
+                    raise ValueError(f'{node.name}: {error}') from error
             plan = Plan(node.identifier, image_base, names, core=node is self.core,
                         sites=sites, x18_sites=x18, thunk_segment=f'__{node.identifier.upper()}T',
                         thunk_address=base, thunks=thunks,
@@ -130,9 +158,10 @@ class Bundle:
         if export_interface is not None:
             from aot.native_abi import validate_signatures
             self.export_interface = json.loads(Path(export_interface).read_text())
+            valid_archs = ('arm64', 'aarch64') if self.machine == 183 else ('x86_64', 'amd64')
             if (not isinstance(self.export_interface, dict) or self.export_interface.get('schema') != 1 or
-                    self.export_interface.get('architecture') not in ('arm64', 'aarch64')):
-                raise ValueError('export interface requires schema 1 and ARM64 architecture')
+                    self.export_interface.get('architecture') not in valid_archs):
+                raise ValueError(f'export interface requires schema 1 and matching {self.architecture} architecture')
             names = self.export_interface.get('exports')
             if not isinstance(names, list) or any(not isinstance(name, str) or not name for name in names):
                 raise ValueError('export interface requires exported names')
@@ -143,22 +172,50 @@ class Bundle:
                 node, index = self.public[name]
                 if node.elf.symbols[index]['info'] & 15 != 2:
                     raise ValueError(f'{name}: export ABI bridges require regular ELF functions')
-                self.export_bridges[name] = (node, index, signature)
-                del self.plans[node.index].public[index]
+                if self.machine == 183 or signature.get('function_pointer_output'):
+                    self.export_bridges[name] = (node, index, signature)
+                    del self.plans[node.index].public[index]
         # A single static TLS image replaces loader-managed dynamic modules.
-        offset = 16
         alignment = max([16]+[n.elf.tls[7] for n in self.nodes if n.elf.tls])
-        for i, node in enumerate(self.link_order):
-            plan = self.plans[node.index]
-            plan.first_tls = i == 0
-            plan.tls_alignment = alignment
-            if node.elf.tls:
-                aligned = align(offset, node.elf.tls[7])
-                plan.tls_offset = aligned
-                plan.tls_padding = aligned-offset
-                plan.module_id = i+1
-                offset = aligned+node.elf.tls[6]
-        self.tls_size = offset
+        if self.machine == 62:
+            # Variant II (x86-64): static TLS blocks sit BEFORE TP at negative offsets.
+            cursor = 0
+            block_starts = {}
+            for i, node in enumerate(self.link_order):
+                plan = self.plans[node.index]
+                plan.first_tls = i == 0
+                plan.last_tls = i == len(self.link_order) - 1
+                plan.tls_alignment = alignment
+                if node.elf.tls:
+                    aligned = align(cursor, node.elf.tls[7])
+                    plan.tls_padding = aligned - cursor
+                    plan.module_id = i + 1
+                    block_starts[node.index] = aligned
+                    cursor = aligned + node.elf.tls[6]
+            self.tls_tp_offset = align(cursor, alignment)
+            if self.link_order:
+                self.plans[self.link_order[-1].index].tls_tail_padding = self.tls_tp_offset - cursor
+            for node in self.link_order:
+                plan = self.plans[node.index]
+                if node.index in block_starts:
+                    plan.tls_offset = block_starts[node.index] - self.tls_tp_offset
+                else:
+                    plan.tls_offset = 0
+            self.tls_size = self.tls_tp_offset
+        else:
+            offset = 16
+            self.tls_tp_offset = 0x1000
+            for i, node in enumerate(self.link_order):
+                plan = self.plans[node.index]
+                plan.first_tls = i == 0
+                plan.tls_alignment = alignment
+                if node.elf.tls:
+                    aligned = align(offset, node.elf.tls[7])
+                    plan.tls_offset = aligned
+                    plan.tls_padding = aligned-offset
+                    plan.module_id = i+1
+                    offset = aligned+node.elf.tls[6]
+            self.tls_size = offset
         for node in self.nodes:
             plan = self.plans[node.index]
             for index, symbol in enumerate(node.elf.symbols):
@@ -173,7 +230,7 @@ class Bundle:
                         if owner.native:
                             plan.imports[index] = '_'+symbol['name']
                             signature = owner.native.get('signatures', {}).get(symbol['name'])
-                            if signature:
+                            if signature and (self.machine == 183 or signature.get('function_pointer_output')):
                                 label = f'_aot_native_{owner.identifier}_s{definition_index}'
                                 plan.imports[index] = label
                                 self.native_bridges[label] = (symbol['name'], signature)
@@ -203,7 +260,7 @@ class Bundle:
                 self.native_pointer_providers.append(owner)
             if self.core or pointer_outputs:
                 for index, symbol in enumerate(owner.elf.symbols):
-                    if symbol['name'] in signatures:
+                    if symbol['name'] in signatures and (self.machine == 183 or signatures[symbol['name']].get('function_pointer_output')):
                         label = f'_aot_native_{owner.identifier}_s{index}'
                         self.native_bridges[label] = (symbol['name'], signatures[symbol['name']])
                         if signatures[symbol['name']].get('function_pointer_output'):
@@ -213,8 +270,12 @@ class Bundle:
         directory = Path(directory)
         directory.mkdir(parents=True, exist_ok=True)
         components = {}
+        if self.machine == 62:
+            from aot.emit_x86_64 import emit_x86_64 as emit_module
+        else:
+            emit_module = emit
         for node in self.nodes:
-            components[node.index] = emit(node.path, directory/node.identifier, self.plans[node.index])
+            components[node.index] = emit_module(node.path, directory/node.identifier, self.plans[node.index])
         numbers = sorted({number for component in components.values() for number in component['numbers']})
         report = self.graph.report()
         report.update({'components': {self.graph.nodes[i].name: component for i, component in components.items()},
@@ -225,6 +286,8 @@ class Bundle:
                        'segments': {name: address for component in components.values() for name, address in component['segments'].items()},
                        'complete': False})
         if self.core:
+            if self.machine == 62:
+                raise ValueError('full x86-64 glibc bootstrap is not yet supported; supply native macOS providers or standalone x86-64 ELF libraries')
             from aot.tunables import extract
             loader = next((node for node in self.graph.nodes if node.intrinsic and not node.native and
                            any(s['name']=='__tunable_get_val' and s['shndx'] for s in node.elf.symbols)), None)
@@ -233,13 +296,14 @@ class Bundle:
             tid_offset = extract_tid_offset(self.core.elf)
             report = emit_native(directory, report, extract(loader.elf),
                                  core_initializers=len(components[self.core.index]['initializers']),
-                                 tid_offset=tid_offset)
+                                 tid_offset=tid_offset, architecture=self.architecture,
+                                 tls_tp_offset=self.tls_tp_offset)
             report['tid_offset'] = tid_offset
             native = (directory/'native.c').read_text()
             # Generate static module access from the TLS plan, without a loader.
             native = native.replace('if (index[0] != 1) __builtin_trap();\n    return (unsigned char *)aot_thread_pointer()+16+index[1];',
                                     'switch (index[0]) {\n'+''.join(
-                                        f'    case {self.plans[n.index].module_id}: return (unsigned char *)aot_thread_pointer()+{self.plans[n.index].tls_offset}+index[1];\n'
+                                        f'    case {self.plans[n.index].module_id}: return (unsigned char *)aot_thread_pointer()+({self.plans[n.index].tls_offset})+index[1];\n'
                                         for n in self.link_order if n.elf.tls)+'    default: __builtin_trap();\n    }')
             # Late-bound modules can be included as roots even when they have
             # no DT_NEEDED edge. Their SONAMEs resolve to this same native image
@@ -253,12 +317,28 @@ class Bundle:
                 for node in providers}
             native += '\n'+Path(__file__).with_name('native_dl.c').read_text()
             native += '\n'+Path(__file__).with_name('native_tls_dtors.c').read_text()
+        elif self.machine == 62 and (numbers or any(c['syscall_sites'] for c in components.values())):
+            report = emit_native(directory, report, tunables=None, core_initializers=0,
+                                 architecture='x86_64', tls_tp_offset=self.tls_tp_offset,
+                                 include_glibc=False)
+            native = (directory/'native.c').read_text()
+            native = native.replace('if (index[0] != 1) __builtin_trap();\n    return (unsigned char *)aot_thread_pointer()+16+index[1];',
+                                    'switch (index[0]) {\n'+''.join(
+                                        f'    case {self.plans[n.index].module_id}: return (unsigned char *)aot_thread_pointer()+({self.plans[n.index].tls_offset})+index[1];\n'
+                                        for n in self.link_order if n.elf.tls)+'    default: __builtin_trap();\n    }')
         else:
             if numbers:
                 raise ValueError('syscall lowering currently needs the libc platform profile')
             native = '#include <stdint.h>\n#include <crt_externs.h>\n'
             native += 'struct tlv {void *(*address)(struct tlv *); uintptr_t key,offset;};\nextern struct tlv aot_tls_descriptor;\n'
-            native += 'void *aot_thread_pointer(void) {return (unsigned char *)aot_tls_descriptor.address(&aot_tls_descriptor)+0x1000;}\n'
+            if self.machine == 62:
+                native += 'static _Thread_local int aot_thread_initialized;\n'
+                native += 'static const uintptr_t aot_stack_guard = 0x51a7603952b34800ULL;\n'
+                native += 'static const uintptr_t aot_ptr_guard = 0x91c57380ea2764bcULL;\n'
+                native += (f'void *aot_thread_pointer(void) {{unsigned char *tp=(unsigned char *)aot_tls_descriptor.address(&aot_tls_descriptor)+{hex(self.tls_tp_offset)};'
+                           'if (!aot_thread_initialized) {aot_thread_initialized=1; *(void **)tp=tp; *(uintptr_t *)(tp+0x28)=aot_stack_guard; *(uintptr_t *)(tp+0x30)=aot_ptr_guard;} return tp;}\n')
+            else:
+                native += 'void *aot_thread_pointer(void) {return (unsigned char *)aot_tls_descriptor.address(&aot_tls_descriptor)+0x1000;}\n'
             native += '__attribute__((constructor)) static void aot_initialize(void) {int argc=*_NSGetArgc();char **argv=*_NSGetArgv(), **env=*_NSGetEnviron();\n/* BUNDLE_INIT */\n}\n'
             native = native.replace('/* BUNDLE_INIT */', '(void)argc;(void)argv;(void)env;\n/* BUNDLE_INIT */')
             report['unsupported_syscalls'] = []
@@ -299,12 +379,14 @@ class Bundle:
         if self.native_bridges or self.export_bridges:
             from aot.native_abi import emit_bridge
             assembly = ''.join(
-                emit_bridge(label, '_'+name, signature, self.native_pointer_resolvers.get(label))
+                emit_bridge(label, '_'+name, signature, self.native_pointer_resolvers.get(label),
+                            architecture=self.architecture)
                 for label, (name, signature) in self.native_bridges.items())
             assembly += ''.join(
                 emit_bridge('_g_'+name, node.symbol_name(index), signature,
                             '_aot_export_function_pointer' if signature.get('function_pointer_output') else None,
-                            caller_abi='darwin', indirect=True, private=False)
+                            caller_abi='darwin', indirect=True, private=False,
+                            architecture=self.architecture)
                 for name, (node, index, signature) in self.export_bridges.items())
             (directory/'native_abi.S').write_text(assembly)
         report['native_abi_bridges'] = sorted(name for name, _ in self.native_bridges.values())

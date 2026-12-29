@@ -23,11 +23,12 @@ def prepare_bundle(source, directory, library_paths=(), experimental=False, addi
             flags += ['-segaddr', thunk['segment'], hex(thunk['address']),
                       '-segprot', thunk['segment'], 'rx', 'rx']
         for name, load in zip(plan.segments, node.elf.loads):
-            address = plan.base+(load[3] & -0x4000)
+            address = plan.base+(load[3] & -bundle.page_size)
             protection = ''.join(letter for flag, letter in [(4,'r'),(2,'w'),(1,'x')] if load[1] & flag)
             flags += ['-segaddr', name, hex(address), '-segprot', name, protection, protection]
     report['native_build'] = {
         'schema': 1,
+        'architecture': bundle.architecture,
         'modules': [node.identifier for node in bundle.link_order],
         'linker_flags': flags,
         'abi_bridge': 'native_abi.S' if report['native_abi_bridges'] or report['export_abi_bridges'] else None,
@@ -57,7 +58,9 @@ def main():
         provider = None
         if args.ubuntu_cache:
             from aot.ubuntu import UbuntuDependencies
-            provider = UbuntuDependencies(args.ubuntu_cache, args.ubuntu_keyring)
+            from machso import ELF
+            arch = 'x86_64' if ELF.peek_machine(args.input) == 62 else 'arm64'
+            provider = UbuntuDependencies(args.ubuntu_cache, args.ubuntu_keyring, architecture=arch)
         if args.plan_only:
             graph = Graph(args.input, args.library_path, args.include, args.native_provider, provider)
             report = graph.report()

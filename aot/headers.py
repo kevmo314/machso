@@ -26,10 +26,10 @@ def scalar_type(type_):
 
 
 def read_signatures(headers, exports, include_dirs=(), clang='clang', language='c', sysroot=None,
-                    signature_typedefs=None):
+                    signature_typedefs=None, architecture='arm64'):
     from clang.cindex import CursorKind, Diagnostic, Index, TypeKind
     resource = subprocess.check_output([clang, '-print-resource-dir'], text=True).strip()
-    target = 'aarch64-unknown-linux-gnu'
+    target = 'x86_64-unknown-linux-gnu' if architecture in ('x86_64', 'amd64') else 'aarch64-unknown-linux-gnu'
     args = ['-target', target, '-x', language, '-resource-dir', resource]
     if sysroot:
         args += ['--sysroot', str(Path(sysroot).resolve())]

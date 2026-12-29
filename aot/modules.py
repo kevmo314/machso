@@ -8,7 +8,7 @@ def emit_modules(nodes, plans, native_providers=()):
     nodes = [*nodes, *native_providers]
     indexes = {node.index: i for i, node in enumerate(nodes)}
     lines = ['#include <dlfcn.h>', '#include <string.h>',
-             'struct aot_symbol {const char *name,*version; const void *address; uintptr_t tls; int hidden,is_tls,unsupported;};',
+             'struct aot_symbol {const char *name,*version; const void *address; intptr_t tls; int hidden,is_tls,unsupported;};',
              'struct aot_module {const char *name,*path; const struct aot_symbol *symbols; size_t count; '
              + 'const unsigned *scope; size_t scope_count; void *native;};']
     rows = []

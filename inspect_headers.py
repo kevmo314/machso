@@ -33,7 +33,8 @@ def main():
                 raise ValueError(f'{name}: duplicate signature typedef selection')
             typedefs[name] = type_
         report = read_signatures(args.header, interface.get('function_exports', interface['exports']), args.include_dir,
-                                 args.clang, args.language, args.sysroot, typedefs)
+                                 args.clang, args.language, args.sysroot, typedefs,
+                                 architecture=interface.get('architecture', 'arm64'))
         interface['signatures'] = report['signatures']
         for output in args.function_pointer_output:
             name, argument, unavailable = output.split(':')

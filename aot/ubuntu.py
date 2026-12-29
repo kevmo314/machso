@@ -14,11 +14,14 @@ class UbuntuDependencies:
     USER_AGENT = 'machso/0.1 (+https://github.com/kevmo314/machso)'
 
     def __init__(self, cache, keyring='/usr/share/keyrings/ubuntu-archive-keyring.gpg',
-                 mirror='https://ports.ubuntu.com/ubuntu-ports/', user_agent=USER_AGENT):
+                 mirror=None, user_agent=USER_AGENT, architecture='arm64'):
         # The current libc lowering profile targets Noble's glibc 2.39.
         self.cache = Path(cache).resolve()
         self.keyring = Path(keyring)
-        self.mirror = mirror.rstrip('/')+'/'
+        self.architecture = 'amd64' if architecture in ('x86_64', 'amd64') else 'arm64'
+        default_mirror = ('https://archive.ubuntu.com/ubuntu/' if self.architecture == 'amd64'
+                          else 'https://ports.ubuntu.com/ubuntu-ports/')
+        self.mirror = (mirror or default_mirror).rstrip('/')+'/'
         self.user_agent = user_agent
         self.hashes = None
         self.records = {}
@@ -78,11 +81,15 @@ class UbuntuDependencies:
             raise ValueError(f'index absent from signed Ubuntu Release: {relative}')
         return self.download('dists/noble/'+relative, self.hashes[relative])
 
+    def _lib_prefixes(self):
+        triple = 'x86_64-linux-gnu' if self.architecture == 'amd64' else 'aarch64-linux-gnu'
+        return (f'usr/lib/{triple}/', f'lib/{triple}/')
+
     def package_for(self, name):
         if self._contents_map is None:
-            prefixes = ('usr/lib/aarch64-linux-gnu/', 'lib/aarch64-linux-gnu/')
+            prefixes = self._lib_prefixes()
             mapping = {}
-            with gzip.open(self.index('Contents-arm64.gz'), 'rt') as contents:
+            with gzip.open(self.index(f'Contents-{self.architecture}.gz'), 'rt') as contents:
                 for line in contents:
                     if not line.startswith(prefixes):
                         continue
@@ -106,7 +113,7 @@ class UbuntuDependencies:
             records = self._packages_by_component.get(component)
             if records is None:
                 records = {}
-                with lzma.open(self.index(component+'/binary-arm64/Packages.xz'), 'rt') as index:
+                with lzma.open(self.index(f'{component}/binary-{self.architecture}/Packages.xz'), 'rt') as index:
                     record = {}
                     # Also accept a final stanza without a trailing blank line.
                     for line in index:
@@ -123,14 +130,15 @@ class UbuntuDependencies:
                 self._packages_by_component[component] = records
             if package in records:
                 return records[package]
-        raise ValueError(f'{package}: absent from ARM64 Ubuntu package indexes')
+        raise ValueError(f'{package}: absent from {self.architecture} Ubuntu package indexes')
 
     def find(self, name, machine):
-        if machine != 183 or '/' in name:
-            raise ValueError('Ubuntu acquisition supports ARM64 SONAME dependencies')
+        expected_machine = 62 if self.architecture == 'amd64' else 183
+        if machine != expected_machine or '/' in name:
+            raise ValueError(f'Ubuntu acquisition supports {self.architecture} SONAME dependencies')
         package = self.package_for(name)
         record = self.package_record(package)
-        if record.get('Architecture') not in ('arm64', 'all'):
+        if record.get('Architecture') not in (self.architecture, 'all'):
             raise ValueError(f'{package}: wrong package architecture')
         archive = self.download(record['Filename'], record['SHA256'])
         destination = self.cache/'extracted'/record['SHA256']
@@ -153,7 +161,8 @@ class UbuntuDependencies:
                     if process.wait():
                         raise ValueError(f'{package}: could not extract package payload')
                 Path(temporary).rename(destination)
-        library = next((destination/path/name for path in ('usr/lib/aarch64-linux-gnu', 'lib/aarch64-linux-gnu')
+        triple = 'x86_64-linux-gnu' if self.architecture == 'amd64' else 'aarch64-linux-gnu'
+        library = next((destination/path/name for path in (f'usr/lib/{triple}', f'lib/{triple}')
                         if (destination/path/name).is_file()), None)
         if library is None:
             raise ValueError(f'{package}: package does not provide {name}')

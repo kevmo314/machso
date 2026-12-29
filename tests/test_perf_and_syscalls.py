@@ -97,7 +97,7 @@ class PerfAndSyscallsTests(unittest.TestCase):
         helpers_end = native_src.index('\nlong aot_unresolved_syscall', errno_start)
         helpers = native_src[errno_start:helpers_end]
         tid_start = native_src.index('static pthread_key_t aot_clear_tid_key')
-        tid_end = native_src.index('\n/* Native callers put arm64 varargs', tid_start)
+        tid_end = native_src.index('\n#ifndef AOT_STANDALONE_RUNTIME', tid_start)
         clear_tid_code = native_src[tid_start:tid_end]
         futex_portable = futex_src
         if sys.platform != 'darwin':
@@ -127,9 +127,13 @@ class PerfAndSyscallsTests(unittest.TestCase):
 #include <sys/utsname.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <dlfcn.h>
+#endif
 #define AOT_TID_OFFSET 0x670
 static unsigned char fake_tp[0x1000];
 static void *aot_thread_pointer(void) {{ return fake_tp + 0x800; }}
+static uint32_t aot_current_tid(void) {{ return *(uint32_t *)(fake_tp + 0x800 - AOT_TID_OFFSET); }}
 {helpers}
 {futex_portable}
 {clear_tid_code}
