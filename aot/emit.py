@@ -72,6 +72,8 @@ def scan(elf):
                 number = ins.operands[1].imm if mnemonic == 'mov' and ins.operands[1].type == ARM64_OP_IMM else None
             if any(ins.reg_name(r) in ('x18', 'w18') for bank in (reads, writes) for r in bank):
                 writes_names = [ins.reg_name(r) for r in writes]
+                if mnemonic == 'adds':  # Capstone reports only the flags.
+                    writes_names.append(ins.reg_name(ins.operands[0].reg))
                 record = {'address': address, 'kind': 'x18', 'instruction': mnemonic+' '+operands,
                           'writes': writes_names}
                 x18.append(record)
@@ -130,6 +132,16 @@ def lower_x18(site):
     rewritten = re.sub(r'\b([wx])18\b', lambda m: m[1]+str(value_reg), instruction)
     rewritten = re.sub(r'\bsp\b', f'x{stack_reg}', rewritten)
     mnemonic = instruction.split()[0]
+    if instruction == 'add sp, sp, x18':
+        # Compilers free large frames this way. The last register waits just
+        # below the new stack pointer, which is above the spill frame.
+        lines += [f'add x{stack_reg}, x{stack_reg}, x{value_reg}', f'str x{stack_reg}, [sp, #792]',
+                  *restore_frame()[:-1], 'ldr x17, [sp, #792]', 'ldr x16, [sp, #136]',
+                  'str x16, [x17, #-8]', 'ldr x16, [sp, #128]', 'mov sp, x17',
+                  'ldr x17, [sp, #-8]', f'b Lelf_{address+4:x}']
+        return lines, set()
+    if 'sp' in site['writes']:
+        raise ValueError(f'unsupported stack pointer update at {address:#x}: {instruction}')
     if mnemonic in ('blr', 'br', 'ret'):
         # Restore the caller's actual stack before entering the target. Keeping
         # the spill frame below SP would corrupt stack arguments and lose return
@@ -158,6 +170,9 @@ def lower_x18(site):
         if normalized.startswith(('x', 'w')) and normalized[1:].isdigit():
             index = int(normalized[1:])
             if index != 18: lines.append(f'str x{index}, [sp, #{index*8}]')
+        elif normalized[0] in 'bhsdqv' and normalized[1:].isdigit():
+            index = int(normalized[1:])
+            lines.append(f'str q{index}, [sp, #{256+index*16}]')
     if any(name in ('w18', 'x18') for name in site['writes']):
         lines.append(f'str x{value_reg}, [x{pointer_reg}]')
     lines += [f'mrs x{pointer_reg}, nzcv', f'str x{pointer_reg}, [sp, #248]',
