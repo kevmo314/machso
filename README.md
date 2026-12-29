@@ -163,3 +163,7 @@ installation, ARM64 glibc linking/signing, and x86-64 linking/signing plus
 Rosetta execution when available on the runner), and published automatically
 with `.whl`, `.tar.gz`, and `SHA256SUMS.txt` assets via
 [`.github/workflows/release.yml`](.github/workflows/release.yml).
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).
