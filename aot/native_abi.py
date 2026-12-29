@@ -29,7 +29,83 @@ def validate_signatures(provider):
     return signatures
 
 
-def emit_bridge(label, target, signature, pointer_resolver=None, caller_abi='linux', indirect=False, private=True):
+def emit_bridge_x86_64(label, target, signature, pointer_resolver=None, indirect=False, private=True):
+    """Emit a System V AMD64 wrapper (Linux and Darwin share the same x86-64 ABI)."""
+    output = signature.get('function_pointer_output')
+    lines = ['.intel_syntax noprefix', '.text', '.p2align 4', f'.globl {label}',
+             *([f'.private_extern {label}'] if private else []), f'{label}:']
+    if not output:
+        lines.append(f'    jmp {target}')
+        return '\n'.join(lines) + '\n'
+    if not pointer_resolver:
+        raise ValueError('function pointer output requires its provider resolver')
+    gp_regs = ['rdi', 'rsi', 'rdx', 'rcx', 'r8', 'r9']
+    gp = fp = stack_slot = 0
+    output_load = None
+    for index, argument in enumerate(signature['arguments']):
+        floating = argument.startswith('f')
+        if floating:
+            if fp < 8:
+                fp += 1
+            else:
+                stack_slot += 1
+        else:
+            if gp < 6:
+                if index == output['argument']:
+                    output_load = f'    mov rbx, {gp_regs[gp]}'
+                gp += 1
+            else:
+                if index == output['argument']:
+                    output_load = f'    mov rbx, [rbp + {16 + stack_slot * 8}]'
+                stack_slot += 1
+    stack_args = stack_slot
+    done = label + '_pointer_done'
+    returned = label + '_pointer_return'
+    unavailable = label + '_pointer_unavailable'
+    status = output['unavailable_result']
+    # Entry rsp is 8 mod 16. Three pushes (rbp, rbx, r12 = 24 bytes) align rsp to 0 mod 16.
+    # Copy any stack arguments into a 16-byte-aligned region right below the saved registers.
+    copy_bytes = ((stack_args * 8) + 15) & -16
+    lines += [
+        '    push rbp',
+        '    mov rbp, rsp',
+        '    push rbx',
+        '    push r12',
+        *([f'    sub rsp, {copy_bytes}'] if copy_bytes else []),
+        output_load,
+    ]
+    for i in range(stack_args):
+        lines += [f'    mov r11, [rbp + {16 + i * 8}]', f'    mov [rsp + {i * 8}], r11']
+    lines += [
+        f'    call {target}',
+        '    test eax, eax',
+        f'    jnz {done}',
+        '    mov r12d, eax',
+        '    test rbx, rbx',
+        f'    jz {unavailable}',
+        '    mov rdi, [rbx]',
+        f'    call {pointer_resolver}',
+        '    mov [rbx], rax',
+        '    test rax, rax',
+        f'    jnz {returned}',
+        f'{unavailable}:',
+        f'    mov r12d, {status}',
+        f'{returned}:',
+        '    mov eax, r12d',
+        f'{done}:',
+        *([f'    add rsp, {copy_bytes}'] if copy_bytes else []),
+        '    pop r12',
+        '    pop rbx',
+        '    pop rbp',
+        '    ret',
+    ]
+    return '\n'.join(lines) + '\n'
+
+
+def emit_bridge(label, target, signature, pointer_resolver=None, caller_abi='linux', indirect=False, private=True,
+                architecture='arm64'):
+    if architecture == 'x86_64':
+        return emit_bridge_x86_64(label, target, signature, pointer_resolver, indirect, private)
     if caller_abi not in ('linux', 'darwin'):
         raise ValueError('unsupported bridge caller ABI')
     gp = fp = linux = darwin = 0
@@ -106,7 +182,7 @@ def emit_bridge(label, target, signature, pointer_resolver=None, caller_abi='lin
     return '\n'.join(lines)+'\n'
 
 
-def emit_pointer_resolver(provider):
+def emit_pointer_resolver(provider, architecture='arm64'):
     """Translate only declared native function addresses; unknown pointers pass through."""
     declarations, rows = [], []
     signatures = provider.native.get('signatures', {})
@@ -115,6 +191,9 @@ def emit_pointer_resolver(provider):
     for index, symbol in definitions:
         name = symbol['name']
         if name not in signatures and name not in unsupported:
+            continue
+        if architecture == 'x86_64' and name in signatures and not signatures[name].get('function_pointer_output'):
+            # Ordinary x86-64 scalar functions already share Darwin's System V ABI.
             continue
         raw = f'aot_raw_{provider.identifier}_{index}'
         declarations.append(f'extern const unsigned char {raw}[] __asm__({json.dumps("_"+name)});')
@@ -125,6 +204,9 @@ def emit_pointer_resolver(provider):
             declarations.append(f'extern const unsigned char {address}[] __asm__({json.dumps(target)});')
         rows.append('{'+raw+','+address+'}')
     function = f'aot_native_{provider.identifier}_function_pointer'
+    if not rows:
+        return (f'__attribute__((visibility("hidden"))) void *{function}(void *address) {{\n'
+                '    return address;\n}\n')
     return ('\n'.join(declarations)+'\n'
             f'__attribute__((visibility("hidden"))) void *{function}(void *address) {{\n'
             '    static const struct {const void *native,*callable;} entries[]={'+','.join(rows)+'};\n'

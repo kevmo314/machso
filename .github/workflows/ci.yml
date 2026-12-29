@@ -41,10 +41,55 @@ jobs:
         run: |
           uv run python compile_bundle.py /usr/aarch64-linux-gnu/lib/libc.so.6 build/glibc-prepared \
             -L /usr/aarch64-linux-gnu/lib --experimental
+      - name: Prepare x86-64 bundle for Intel Mac link test
+        run: |
+          uv run python - <<'PY'
+          import subprocess
+          from pathlib import Path
+          from compile_bundle import prepare_bundle
+          root = Path('build/x86-src')
+          root.mkdir(parents=True, exist_ok=True)
+          (root/'leaf.c').write_text('''
+          __attribute__((aligned(32))) __thread int leaf_tls = 17;
+          static int impl_fast(int x) { return x + 100; }
+          static void *resolve_fn(void) { return impl_fast; }
+          int dispatched(int x) __attribute__((ifunc("resolve_fn")));
+          int leaf_value(void) { return leaf_tls; }
+          void __stack_chk_fail(void) { __builtin_trap(); }
+          ''')
+          (root/'root.c').write_text('''
+          extern int leaf_value(void);
+          extern int dispatched(int);
+          __thread int root_tls = 5;
+          static int init_flag = 0;
+          __attribute__((constructor)) static void on_init(void) { init_flag = 7; }
+          long raw_getpid(void) {
+              long ret;
+              __asm__ volatile("mov $39, %%eax; syscall" : "=a"(ret) :: "rcx", "r11", "memory");
+              return ret;
+          }
+          int protected_sum(int n) {
+              volatile char buf[32];
+              buf[0] = (char)n;
+              return buf[0] + leaf_value() + root_tls + dispatched(n) + init_flag;
+          }
+          ''')
+          subprocess.run(['gcc', '-shared', '-fPIC', '-nostdlib', '-O2', str(root/'leaf.c'),
+                          '-Wl,-soname,leaf.so', '-ftls-model=initial-exec', '-o', str(root/'leaf.so')], check=True)
+          subprocess.run(['gcc', '-shared', '-fPIC', '-nostdlib', '-O2', str(root/'root.c'),
+                          '-L'+str(root), '-l:leaf.so', '-fstack-protector-strong', '-ftls-model=initial-exec',
+                          '-o', str(root/'root.so')], check=True)
+          prepare_bundle(root/'root.so', Path('build/x86-prepared'), [root])
+          PY
       - uses: actions/upload-artifact@v4
         with:
           name: glibc-prepared
           path: build/glibc-prepared
+          retention-days: 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: x86-prepared
+          path: build/x86-prepared
           retention-days: 1
 
   macos:
@@ -59,12 +104,45 @@ jobs:
         with:
           name: glibc-prepared
           path: build/glibc-prepared
+      - uses: actions/download-artifact@v4
+        with:
+          name: x86-prepared
+          path: build/x86-prepared
       - name: Run unit tests
         run: uv run --extra headers python -m unittest discover -s tests -p 'test_*.py' -v
-      - name: Link and sign prepared glibc dylib
+      - name: Link and sign prepared glibc dylib (arm64)
         run: |
           uv run python link_bundle.py build/glibc-prepared build/glibc.dylib
           uv run python sign_bundle.py build/glibc.dylib
+      - name: Link and sign prepared x86-64 dylib (Intel Mac)
+        run: |
+          uv run python link_bundle.py build/x86-prepared build/intel.dylib
+          uv run python sign_bundle.py build/intel.dylib
+          uv run python - <<'PY'
+          from aot.macho import native_interface
+          iface = native_interface('build/intel.dylib', 'root.so')
+          assert iface['architecture'] == 'x86_64', iface
+          for name in ('protected_sum', 'raw_getpid', 'dispatched', 'leaf_value'):
+              assert name in iface['exports'], iface
+          assert set(iface['tls_exports']) == {'leaf_tls', 'root_tls'}, iface
+          print('Verified build/intel.dylib:', iface)
+          PY
+      - name: Execute linked x86-64 dylib under Rosetta if available
+        run: |
+          if arch -x86_64 /usr/bin/python3 -c 'import platform; assert platform.machine() == "x86_64"' 2>/dev/null; then
+            arch -x86_64 /usr/bin/python3 - <<'PY'
+          import ctypes, os
+          lib = ctypes.CDLL('./build/intel.dylib')
+          lib.protected_sum.argtypes = [ctypes.c_int]
+          lib.protected_sum.restype = ctypes.c_int
+          lib.raw_getpid.restype = ctypes.c_long
+          assert lib.protected_sum(5) == 5 + 17 + 5 + 105 + 7, lib.protected_sum(5)
+          assert lib.raw_getpid() == os.getpid(), (lib.raw_getpid(), os.getpid())
+          print('Executed build/intel.dylib live under Rosetta x86_64!')
+          PY
+          else
+            echo 'Rosetta x86_64 runtime not available on this runner; link & codesign verified.'
+          fi
       - name: Verify linked dylib exports and dependencies
         run: |
           uv run python - <<'PY'

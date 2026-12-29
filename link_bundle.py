@@ -58,6 +58,9 @@ def link_bundle(directory, output, native_libraries=()):
     build = report['native_build']
     if build['schema'] != 1:
         raise ValueError('unsupported native build schema')
+    arch = build.get('architecture', report.get('architecture', 'arm64'))
+    if arch not in ('arm64', 'x86_64'):
+        raise ValueError(f'unsupported target architecture: {arch}')
     available = {}
     for library in native_libraries:
         library = Path(library).resolve()
@@ -88,25 +91,26 @@ def link_bundle(directory, output, native_libraries=()):
         (directory/'native_exports.txt').write_text((directory/'exports.txt').read_text()+'_g_machso_native_export_abi\n')
         exports = 'native_exports.txt'
     try:
-        run(['clang', '-arch', 'arm64', '-fvisibility=hidden', '-O2', '-Wall', '-Wextra', '-Werror',
+        run(['clang', '-arch', arch, '-fvisibility=hidden', '-O2', '-Wall', '-Wextra', '-Werror',
              '-c', 'native.c', '-o', 'native.o'], directory)
         if build.get('abi_bridge'):
-            run(['clang', '-arch', 'arm64', '-c', build['abi_bridge'], '-o', 'native_abi.o'], directory)
+            run(['clang', '-arch', arch, '-c', build['abi_bridge'], '-o', 'native_abi.o'], directory)
             objects.append('native_abi.o')
         if export_bridges:
-            run(['clang', '-arch', 'arm64', '-O2', '-c', 'export_abi.c', '-o', 'export_abi.o'], directory)
+            run(['clang', '-arch', arch, '-O2', '-c', 'export_abi.c', '-o', 'export_abi.o'], directory)
             objects.append('export_abi.o')
         for module in build['modules']:
-            # Retain optional Linux CPU dispatch variants. The platform profile
-            # advertises baseline ARM64 capabilities; it must not select SVE/SME
-            # code on Apple CPUs. These flags only assemble original snippets.
-            run(['clang', '-arch', 'arm64', '-march=armv9.4-a+sve+sve2+sme+sme2',
+            # On ARM64, retain optional Linux CPU dispatch variants while advertising
+            # baseline capabilities so Apple CPUs never execute SVE/SME paths.
+            asm_flags = ['-march=armv9.4-a+sve+sve2+sme+sme2'] if arch == 'arm64' else []
+            run(['clang', '-arch', arch, *asm_flags,
                  '-c', 'image.S', '-o', 'image.o'], directory/module)
             objects.append(module+'/image.o')
         reserve_native_space(report, directory, objects)
         # A converted SDK also exports Linux libc names. Native bootstrap
         # calls must bind to Darwin, including pthread's incompatible structs.
-        run(['clang', '-dynamiclib', *objects, '-lSystem', *dependencies, '-Wl,'+','.join(build['linker_flags']),
+        run(['clang', '-arch', arch, '-dynamiclib', *objects, '-lSystem', *dependencies,
+             '-Wl,'+','.join(build['linker_flags']),
              # Widely separated functions can exceed compact unwind's 24-bit
              # compressed offsets. Retain DWARF unwind information instead.
              *(['-Wl,-no_compact_unwind'] if build.get('native_space_shift') else []),

@@ -47,8 +47,8 @@ class Graph:
         for path in native_providers:
             path = Path(path).resolve()
             declaration = json.loads(path.read_text())
-            if declaration.get('schema') != 1 or declaration.get('architecture') != 'arm64':
-                raise ValueError('native provider requires schema 1 and ARM64 architecture')
+            if declaration.get('schema') != 1 or declaration.get('architecture') not in ('arm64', 'x86_64'):
+                raise ValueError('native provider requires schema 1 and ARM64 or x86-64 architecture')
             name = declaration.get('soname')
             if not isinstance(name, str) or not name or '/' in name or name in self.native_paths:
                 raise ValueError(f'invalid or duplicate native provider SONAME: {name}')
@@ -129,8 +129,10 @@ class Graph:
                             'version': declaration.get('symbol_versions', {}).get(name),
                             'version_hidden': False, 'value': 0}
                            for name in declaration['exports']]
+                arch = declaration['architecture']
+                machine = 183 if arch == 'arm64' else 62
                 elf = SimpleNamespace(soname=declaration['soname'], symbols=symbols,
-                                      needed=[], tls=None, machine=183, architecture='aarch64',
+                                      needed=[], tls=None, machine=machine, architecture=arch,
                                       data=path.read_bytes())
                 node = Node(path, elf, len(self.nodes), intrinsic=True, native=declaration)
                 self.nodes.append(node)

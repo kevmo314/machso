@@ -231,6 +231,7 @@ class CoreFixesTests(unittest.TestCase):
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#undef __x86_64__
 {native_fn}
 {compat_fn}
 int main(void) {{

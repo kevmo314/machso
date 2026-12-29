@@ -113,14 +113,17 @@ def file_hash(path):
 
 def native_interface(path, soname):
     with Path(path).open('rb') as source, mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ) as data:
-        if (len(data) < 32 or struct.unpack_from('<II', data) != (0xfeedfacf, 0x100000c)
-                or struct.unpack_from('<I', data, 12)[0] != 6):
-            raise ValueError('native provider must be a thin ARM64 Mach-O dylib')
+        if len(data) < 32:
+            raise ValueError('native provider must be a thin ARM64 or x86-64 Mach-O dylib')
+        magic, cputype = struct.unpack_from('<II', data)
+        if magic != 0xfeedfacf or cputype not in (0x100000c, 0x1000007) or struct.unpack_from('<I', data, 12)[0] != 6:
+            raise ValueError('native provider must be a thin ARM64 or x86-64 Mach-O dylib')
+        arch = 'arm64' if cputype == 0x100000c else 'x86_64'
         command = next(o for kind, o, _ in load_commands(data) if kind == 13)
         start = command+struct.unpack_from('<I', data, command+8)[0]
         install_name = data[start:data.find(b'\0', start)].decode()
         names = exports(data)[3]
-    return {'schema': 1, 'soname': soname, 'architecture': 'arm64',
+    return {'schema': 1, 'soname': soname, 'architecture': arch,
             'native_install_name': install_name,
             'tls_exports': sorted(name[1:] for name, terminal in names.items()
                                   if name.startswith('_') and read_uleb(terminal, 0)[0] & 3 == 1),
@@ -162,10 +165,11 @@ def finish(path, expected_layout):
                 # Imports may share a string suffix with exported names; skip N_STAB debug entries.
                 if not (kind & 0xe0) and (kind & 0x0e) and data[stroff+string_index:stroff+string_index+3] == b'_g_':
                     patches.append((offset, struct.pack('<I', string_index+2)))
+            page = 0x1000 if struct.unpack_from('<I', header, 4)[0] == 0x1000007 else 0x4000
             for kind, offset, _ in commands:
                 if kind == 0x19 and data[offset+8:offset+24].rstrip(b'\0') == b'__LINKEDIT':
                     fileoff = struct.unpack_from('<Q', data, offset+40)[0]
-                    struct.pack_into('<Q', header, offset+32, align(final_size-fileoff))
+                    struct.pack_into('<Q', header, offset+32, align(final_size-fileoff, page))
                     struct.pack_into('<Q', header, offset+48, final_size-fileoff)
             kept = [bytes(header[offset:offset+size]) for kind, offset, size in commands if kind != 0x1d]
             command_bytes = b''.join(kept)
