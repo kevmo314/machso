@@ -4,7 +4,7 @@ import os
 import subprocess
 import sys
 
-CHECKS = ('throw', 'library_throw', 'backtrace', 'images', 'environment')
+CHECKS = ('throw', 'library_throw', 'backtrace', 'images', 'environment', 'x18')
 
 
 def check(library, name):

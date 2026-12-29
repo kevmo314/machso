@@ -149,6 +149,8 @@ def scan(elf):
                 reads, writes = ins.regs_access()
                 read_names = [ins.reg_name(r) for r in reads]
                 write_names = [ins.reg_name(r) for r in writes]
+                if ins.mnemonic == 'adds':  # Capstone reports only the flags.
+                    write_names.append(ins.reg_name(ins.operands[0].reg))
                 if any(name in ('x18', 'w18') for name in read_names + write_names):
                     record = {'address': pc, 'kind': 'x18', 'instruction': ins.mnemonic + ' ' + ins.op_str,
                               'writes': write_names}
@@ -229,6 +231,14 @@ def lower_x18(site):
         lines += [prefix+f'Laot_take_{address:x}', *restore_frame(), f'b Lelf_{address+4:x}',
                   f'Laot_take_{address:x}:', *restore_frame(), f'b Lelf_{destination:x}']
         return lines, {destination}
+    if instruction == 'add sp, sp, x18':
+        # Compilers free large frames this way. The last register waits just
+        # below the new stack pointer, which is above the spill frame.
+        lines += [f'add x{stack_reg}, x{stack_reg}, x{value_reg}', f'str x{stack_reg}, [sp, #792]',
+                  *restore_frame()[:-1], 'ldr x17, [sp, #792]', 'ldr x16, [sp, #136]',
+                  'str x16, [x17, #-8]', 'ldr x16, [sp, #128]', 'mov sp, x17',
+                  'ldr x17, [sp, #-8]', f'b Lelf_{address+4:x}']
+        return lines, set()
     if any(r in ('sp', 'wsp') for r in site['writes']) or re.search(r'\bwsp\b', instruction):
         raise ValueError(f'unsupported x18 instruction using/modifying sp/wsp at {address:#x}: {instruction}')
     if (mnemonic in ('ldr', 'ldrsw', 'prfm', 'retaa', 'retab') and '[' not in instruction) or mnemonic.startswith((
