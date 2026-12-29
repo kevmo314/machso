@@ -5,7 +5,8 @@ from pathlib import Path
 from machso import align
 from aot.graph import Graph, exported
 from aot.emit import emit, scan, save_frame, restore_frame, lower_x18, ELF_BASE
-from aot.lower import emit_native, extract_tid_offset, PROVIDED_LOADER_IMPORTS
+from aot.lower import (emit_native, extract_tid_offset, extract_rseq_offset,
+                       extract_tls_static_offsets, PROVIDED_LOADER_IMPORTS, X86_64_XSAVE_INIT_C)
 
 
 @dataclass
@@ -38,8 +39,8 @@ class Plan:
 
 def trampoline_layout_x86_64(start, extent, windows, identifier):
     """Reserve a nearby prefix trampoline segment within x86-64 rel32 (±2 GiB) reach."""
-    # Each lowered window takes at most ~1 KiB of trampoline code.
-    size = align(64 + sum(max(256, 1024 * len(w['items'])) for w in windows), 0x1000)
+    # Each lowered window reserves 768 B per item (vector save/restore is shared).
+    size = align(1024 + sum(max(256, 768 * len(w.get('items', ()))) for w in windows), 0x1000)
     extent = align(extent, 0x1000)
     image_base = start + size
     for window in windows:
@@ -286,18 +287,19 @@ class Bundle:
                        'segments': {name: address for component in components.values() for name, address in component['segments'].items()},
                        'complete': False})
         if self.core:
-            if self.machine == 62:
-                raise ValueError('full x86-64 glibc bootstrap is not yet supported; supply native macOS providers or standalone x86-64 ELF libraries')
             from aot.tunables import extract
             loader = next((node for node in self.graph.nodes if node.intrinsic and not node.native and
                            any(s['name']=='__tunable_get_val' and s['shndx'] for s in node.elf.symbols)), None)
             if loader is None:
                 raise ValueError('glibc bootstrap requires its matching loader binary for tunable defaults')
             tid_offset = extract_tid_offset(self.core.elf)
+            rseq_offset = extract_rseq_offset(self.core.elf)
+            tls_static_offsets = extract_tls_static_offsets(self.core.elf)
             report = emit_native(directory, report, extract(loader.elf),
                                  core_initializers=len(components[self.core.index]['initializers']),
                                  tid_offset=tid_offset, architecture=self.architecture,
-                                 tls_tp_offset=self.tls_tp_offset)
+                                 tls_tp_offset=self.tls_tp_offset, rseq_offset=rseq_offset,
+                                 tls_static_offsets=tls_static_offsets)
             report['tid_offset'] = tid_offset
             native = (directory/'native.c').read_text()
             # Generate static module access from the TLS plan, without a loader.
@@ -332,18 +334,19 @@ class Bundle:
             native = '#include <stdint.h>\n#include <crt_externs.h>\n'
             native += 'struct tlv {void *(*address)(struct tlv *); uintptr_t key,offset;};\nextern struct tlv aot_tls_descriptor;\n'
             if self.machine == 62:
+                native += X86_64_XSAVE_INIT_C
                 native += 'static _Thread_local int aot_thread_initialized;\n'
                 native += 'static const uintptr_t aot_stack_guard = 0x51a7603952b34800ULL;\n'
                 native += 'static const uintptr_t aot_ptr_guard = 0x91c57380ea2764bcULL;\n'
                 native += (f'void *aot_thread_pointer(void) {{unsigned char *tp=(unsigned char *)aot_tls_descriptor.address(&aot_tls_descriptor)+{hex(self.tls_tp_offset)};'
-                           'if (!aot_thread_initialized) {aot_thread_initialized=1; *(void **)tp=tp; *(uintptr_t *)(tp+0x28)=aot_stack_guard; *(uintptr_t *)(tp+0x30)=aot_ptr_guard;} return tp;}\n')
+                           'if (!aot_thread_initialized) {aot_thread_initialized=1; *(void **)tp=tp; *(void **)(tp+0x10)=tp; *(uintptr_t *)(tp+0x28)=aot_stack_guard; *(uintptr_t *)(tp+0x30)=aot_ptr_guard;} return tp;}\n')
                 native += ('void *aot_import___tls_get_addr(const uintptr_t *index) {\n    switch (index[0]) {\n' +
                            ''.join(f'    case {self.plans[n.index].module_id}: return (unsigned char *)aot_thread_pointer()+({self.plans[n.index].tls_offset})+index[1];\n'
                                    for n in self.link_order if n.elf.tls) +
                            '    default: __builtin_trap();\n    }\n}\n')
             else:
                 native += 'void *aot_thread_pointer(void) {return (unsigned char *)aot_tls_descriptor.address(&aot_tls_descriptor)+0x1000;}\n'
-            native += '__attribute__((constructor)) static void aot_initialize(void) {int argc=*_NSGetArgc();char **argv=*_NSGetArgv(), **env=*_NSGetEnviron();\n/* BUNDLE_INIT */\n}\n'
+            native += '__attribute__((constructor)) static void aot_initialize(void) {' + ('aot_init_xsave(); ' if self.machine == 62 else '') + 'int argc=*_NSGetArgc();char **argv=*_NSGetArgv(), **env=*_NSGetEnviron();\n/* BUNDLE_INIT */\n}\n'
             native = native.replace('/* BUNDLE_INIT */', '(void)argc;(void)argv;(void)env;\n/* BUNDLE_INIT */')
             report['unsupported_syscalls'] = []
         declarations, calls, finalizers = [], [], []

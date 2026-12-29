@@ -56,6 +56,8 @@ jobs:
           (cd /tmp && /tmp/machso-release-venv/bin/machso --version)
           /tmp/machso-release-venv/bin/machso compile /usr/aarch64-linux-gnu/lib/libc.so.6 build/glibc-prepared \
             -L /usr/aarch64-linux-gnu/lib --experimental
+          /tmp/machso-release-venv/bin/machso compile /lib/x86_64-linux-gnu/libc.so.6 build/glibc-x86-prepared \
+            -L /lib/x86_64-linux-gnu -L /lib64 --experimental
           /tmp/machso-release-venv/bin/python -I - <<'PY'
           import subprocess
           from pathlib import Path
@@ -106,6 +108,11 @@ jobs:
           retention-days: 1
       - uses: actions/upload-artifact@v4
         with:
+          name: release-glibc-x86-prepared
+          path: build/glibc-x86-prepared
+          retention-days: 1
+      - uses: actions/upload-artifact@v4
+        with:
           name: release-x86-prepared
           path: build/x86-prepared
           retention-days: 1
@@ -128,6 +135,10 @@ jobs:
           path: build/glibc-prepared
       - uses: actions/download-artifact@v4
         with:
+          name: release-glibc-x86-prepared
+          path: build/glibc-x86-prepared
+      - uses: actions/download-artifact@v4
+        with:
           name: release-x86-prepared
           path: build/x86-prepared
       - name: Run unit tests on macOS
@@ -139,6 +150,8 @@ jobs:
           (cd /tmp && /tmp/machso-release-venv/bin/machso --version)
           /tmp/machso-release-venv/bin/machso link build/glibc-prepared build/glibc.dylib
           /tmp/machso-release-venv/bin/machso sign build/glibc.dylib
+          /tmp/machso-release-venv/bin/machso link build/glibc-x86-prepared build/glibc-x86_64.dylib
+          /tmp/machso-release-venv/bin/machso sign build/glibc-x86_64.dylib
           /tmp/machso-release-venv/bin/machso link build/x86-prepared build/intel.dylib
           /tmp/machso-release-venv/bin/machso sign build/intel.dylib
       - name: Verify linked dylibs and Rosetta execution
@@ -157,15 +170,20 @@ jobs:
                   start = offset + struct.unpack_from('<I', data, offset + 8)[0]
                   deps.append(data[start:data.index(0, start)].decode())
           assert deps == ['/usr/lib/libSystem.B.dylib'], deps
+          x86_glibc_iface = native_interface('build/glibc-x86_64.dylib', 'libc.so.6')
+          assert x86_glibc_iface['architecture'] == 'x86_64', x86_glibc_iface
+          x86_data = Path('build/glibc-x86_64.dylib').read_bytes()
+          _, _, _, x86_names = exports(x86_data)
+          assert '_malloc' in x86_names and '_gnu_get_libc_version' in x86_names, len(x86_names)
           iface = native_interface('build/intel.dylib', 'root.so')
           assert iface['architecture'] == 'x86_64', iface
           for name in ('protected_sum', 'raw_getpid', 'dispatched', 'leaf_value'):
               assert name in iface['exports'], iface
           assert set(iface['tls_exports']) == {'leaf_tls', 'root_tls'}, iface
-          print(f'Verified glibc.dylib ({len(names)} exports) and intel.dylib ({len(iface["exports"])} exports)')
+          print(f'Verified glibc.dylib ({len(names)} exports), glibc-x86_64.dylib ({len(x86_names)} exports), and intel.dylib ({len(iface["exports"])} exports)')
           PY
           if arch -x86_64 /usr/bin/python3 -c 'import platform; assert platform.machine() == "x86_64"' 2>/dev/null; then
-            arch -x86_64 /usr/bin/python3 - <<'PY'
+            arch -x86_64 /usr/bin/python3 -u -X faulthandler - <<'PY'
           import ctypes, os
           lib = ctypes.CDLL('./build/intel.dylib')
           lib.protected_sum.argtypes = [ctypes.c_int]
@@ -173,7 +191,26 @@ jobs:
           lib.raw_getpid.restype = ctypes.c_long
           assert lib.protected_sum(5) == 5 + 17 + 5 + 105 + 7, lib.protected_sum(5)
           assert lib.raw_getpid() == os.getpid(), (lib.raw_getpid(), os.getpid())
-          print('Executed intel.dylib live under Rosetta x86_64!')
+          libc = ctypes.CDLL('./build/glibc-x86_64.dylib')
+          libc.gnu_get_libc_version.restype = ctypes.c_char_p
+          libc.memcpy.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+          libc.memmove.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+          libc.memset.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t]
+          libc.getpid.restype = ctypes.c_int
+          libc.pthread_self.restype = ctypes.c_uint64
+          assert libc.gnu_get_libc_version().decode().startswith('2.')
+          for sz in (200, 4096, 1024 * 1024):
+              src = (ctypes.c_ubyte * sz)(*(i & 0xff for i in range(sz)))
+              dst = (ctypes.c_ubyte * sz)()
+              libc.memcpy(dst, src, sz)
+              assert bytes(dst) == bytes(src), f'memcpy failed at {sz}'
+              libc.memset(dst, 0x5a, sz)
+              assert bytes(dst) == b'\x5a' * sz, f'memset failed at {sz}'
+              libc.memmove(dst, src, sz)
+              assert bytes(dst) == bytes(src), f'memmove failed at {sz}'
+          assert libc.getpid() == os.getpid()
+          assert libc.pthread_self() != 0
+          print('Executed intel.dylib and glibc-x86_64.dylib live under Rosetta x86_64!')
           PY
           else
             echo 'Rosetta x86_64 runtime not available on this runner; link & codesign verified.'

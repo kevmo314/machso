@@ -26,6 +26,9 @@ struct tlv { void *(*address)(struct tlv *); uintptr_t key, offset; };
 extern struct tlv aot_tls_descriptor;
 #ifndef AOT_STANDALONE_RUNTIME
 extern void g___ctype_init(void);
+#ifdef __x86_64__
+extern void g___libc_early_init(int);
+#endif
 extern unsigned char g___libc_single_threaded;
 extern unsigned char g___environ[];
 #endif
@@ -40,7 +43,15 @@ unsigned char aot_import__rtld_global[0x10000];
 char **aot_import__dl_argv;
 int aot_import___libc_enable_secure;
 void *aot_import___libc_stack_end;
+#ifndef AOT_RSEQ_OFFSET
+#define AOT_RSEQ_OFFSET 0xf00
+#endif
+#ifdef __x86_64__
+ptrdiff_t aot_import___rseq_offset = AOT_RSEQ_OFFSET;
+/* AOT_XSAVE_CODE */
+#else
 ptrdiff_t aot_import___rseq_offset = -0xf00;
+#endif
 unsigned int aot_import___rseq_size;
 unsigned int aot_import___rseq_flags;
 #ifdef __x86_64__
@@ -70,11 +81,17 @@ void *aot_thread_pointer(void) {
         }
         aot_thread_tid = (uint32_t)(tid & 0x3fffffff);
 #ifdef __x86_64__
-        /* Variant II x86-64 TCB: %fs:0 is the TP self-pointer, %fs:0x28 is the
-         * stack protector canary, and %fs:0x30 is the pointer guard. */
+        /* Variant II x86-64 TCB: %fs:0 is TP, %fs:0x10 is pthread_self(),
+         * %fs:0x28 is the stack canary, %fs:0x30 is the pointer guard,
+         * %fs:AOT_TID_OFFSET is tid, and %fs:0xf00+4 is rseq cpu_id (-1). */
         *(void **)tp = tp;
+        *(void **)(tp + 0x10) = tp;
         *(uintptr_t *)(tp + 0x28) = aot_import___stack_chk_guard;
         *(uintptr_t *)(tp + 0x30) = aot_import___pointer_chk_guard;
+#ifndef AOT_STANDALONE_RUNTIME
+        *(uint32_t *)(tp + AOT_TID_OFFSET) = aot_thread_tid;
+#endif
+        *(int32_t *)(tp + AOT_RSEQ_OFFSET + 4) = -1;
 #else
         /* The pthread descriptor precedes TP; tid sits at TP - AOT_TID_OFFSET.
          * Recursive mutexes require a nonzero thread ID. Mark rseq cpu_id as
@@ -117,7 +134,19 @@ __attribute__((noreturn)) void aot_import__dl_fatal_printf(const char *fmt, ...)
 
 __attribute__((constructor)) static void aot_initialize(void) {
 #ifdef __x86_64__
+    aot_init_xsave();
     *(uintptr_t *)(aot_import__rtld_global_ro+24) = 4096;
+    *(uint64_t *)(aot_import__rtld_global_ro+0x1e0) = 0x8000;
+    *(uint64_t *)(aot_import__rtld_global_ro+0x1e8) = 0x100000;
+    *(uint64_t *)(aot_import__rtld_global_ro+0x1f0) = 0x100000;
+    *(uint64_t *)(aot_import__rtld_global_ro+0x1f8) = 0x100000;
+    *(uint64_t *)(aot_import__rtld_global_ro+0x200) = 0x100000;
+    *(uint64_t *)(aot_import__rtld_global_ro+0x208) = 0x100000;
+    *(uint64_t *)(aot_import__rtld_global_ro+0x210) = 0x100000;
+#ifdef AOT_TLS_STATIC_SIZE_OFFSET
+    *(uint64_t *)(aot_import__rtld_global_ro+AOT_TLS_STATIC_SIZE_OFFSET) = 0x1000;
+    *(uint64_t *)(aot_import__rtld_global_ro+AOT_TLS_STATIC_ALIGN_OFFSET) = 64;
+#endif
 #else
     *(uintptr_t *)(aot_import__rtld_global_ro+24) = 16384;
 #endif
@@ -129,6 +158,9 @@ __attribute__((constructor)) static void aot_initialize(void) {
     g___libc_single_threaded = 1;
 #endif
     aot_thread_pointer();
+#if defined(__x86_64__) && !defined(AOT_STANDALONE_RUNTIME) && defined(AOT_TLS_STATIC_SIZE_OFFSET)
+    g___libc_early_init(1);
+#endif
     int argc = *_NSGetArgc();
     char **argv = *_NSGetArgv(), **env = *_NSGetEnviron();
     (void)argc; (void)argv; (void)env;
@@ -442,6 +474,8 @@ static long aot_brk(long requested) {
         brk_base = brk_top = region;
     }
     if (requested && (uintptr_t)requested >= (uintptr_t)brk_base && (uintptr_t)requested <= (uintptr_t)brk_base+128*1024*1024) {
+        if ((uintptr_t)requested < (uintptr_t)brk_top)
+            memset((void *)requested, 0, (uintptr_t)brk_top - (uintptr_t)requested);
         size_t length = ((uintptr_t)requested-(uintptr_t)brk_base+16383)&~(size_t)16383;
         if (!length || !mprotect(brk_base, length, PROT_READ|PROT_WRITE)) brk_top = (void *)requested;
     }

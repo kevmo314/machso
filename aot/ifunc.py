@@ -20,8 +20,20 @@ class Resolver:
 
     def memory(self, address, size):
         if self.RTLD_RO <= address < self.RTLD_RO+0x10000:
-            # Baseline CPU features: no optional ISA dispatch, 64-byte cache lines.
-            return {24: 16384 if self.machine == 183 else 4096, 120: 64}.get(address-self.RTLD_RO, 0)
+            # Baseline CPU features: no optional ISA dispatch, 64-byte cache lines,
+            # and sane x86-64 cache/non-temporal copy thresholds for init_cacheinfo.
+            fields = {24: 16384 if self.machine == 183 else 4096, 120: 64}
+            if self.machine == 62:
+                fields.update({
+                    0x1e0: 0x8000,    # data_cache_size (32 KiB)
+                    0x1e8: 0x100000,  # shared_cache_size (1 MiB)
+                    0x1f0: 0x100000,  # non_temporal_threshold
+                    0x1f8: 0x100000,  # rep_movsb_threshold (2.39) / memset_non_temporal_threshold (2.43)
+                    0x200: 0x100000,  # rep_movsb_stop_threshold (2.39) / rep_movsb_threshold (2.43)
+                    0x208: 0x100000,  # rep_stosb_threshold (2.39) / rep_movsb_stop_threshold (2.43)
+                    0x210: 0x100000,  # rep_stosb_threshold (2.43)
+                })
+            return fields.get(address-self.RTLD_RO, 0)
         relocation = self.relocations.get(address)
         if relocation:
             _, kind, index, addend = relocation
@@ -31,7 +43,8 @@ class Resolver:
             if symbol['name'] == '_rtld_global_ro':
                 return self.RTLD_RO
             if symbol['shndx']:
-                return symbol['value']+addend
+                eff_addend = 0 if kind in (6, 7) else addend
+                return symbol['value']+eff_addend
             raise ValueError(f'IFUNC reads unsupported import {symbol["name"]}')
         for p in self.elf.loads:
             if p[3] <= address and address + size <= p[3] + p[5]:
@@ -40,34 +53,41 @@ class Resolver:
                 return 0
         return int.from_bytes(self.elf.read(address, size), 'little')
 
-    def resolve(self, address):
+    def resolve(self, address, allow_null=False):
         if self.machine == 62:
-            return self._resolve_x86_64(address)
+            result, _ = self._resolve_x86_64(address, allow_null=allow_null)
+            return result
         return self._resolve_arm64(address)
 
-    def _resolve_x86_64(self, address):
+    def resolve_with_writes(self, address, allow_null=False):
+        if self.machine == 62:
+            return self._resolve_x86_64(address, allow_null=allow_null)
+        return self._resolve_arm64(address), {}
+
+    def _resolve_x86_64(self, address, allow_null=False):
         canon = {
-            'al': ('rax', 8), 'ax': ('rax', 16), 'eax': ('rax', 32), 'rax': ('rax', 64),
-            'bl': ('rbx', 8), 'bx': ('rbx', 16), 'ebx': ('rbx', 32), 'rbx': ('rbx', 64),
-            'cl': ('rcx', 8), 'cx': ('rcx', 16), 'ecx': ('rcx', 32), 'rcx': ('rcx', 64),
-            'dl': ('rdx', 8), 'dx': ('rdx', 16), 'edx': ('rdx', 32), 'rdx': ('rdx', 64),
-            'sil': ('rsi', 8), 'si': ('rsi', 16), 'esi': ('rsi', 32), 'rsi': ('rsi', 64),
-            'dil': ('rdi', 8), 'di': ('rdi', 16), 'edi': ('rdi', 32), 'rdi': ('rdi', 64),
-            'bpl': ('rbp', 8), 'bp': ('rbp', 16), 'ebp': ('rbp', 32), 'rbp': ('rbp', 64),
-            'spl': ('rsp', 8), 'sp': ('rsp', 16), 'esp': ('rsp', 32), 'rsp': ('rsp', 64),
-            'r8b': ('r8', 8), 'r8w': ('r8', 16), 'r8d': ('r8', 32), 'r8': ('r8', 64),
-            'r9b': ('r9', 8), 'r9w': ('r9', 16), 'r9d': ('r9', 32), 'r9': ('r9', 64),
-            'r10b': ('r10', 8), 'r10w': ('r10', 16), 'r10d': ('r10', 32), 'r10': ('r10', 64),
-            'r11b': ('r11', 8), 'r11w': ('r11', 16), 'r11d': ('r11', 32), 'r11': ('r11', 64),
-            'r12b': ('r12', 8), 'r12w': ('r12', 16), 'r12d': ('r12', 32), 'r12': ('r12', 64),
-            'r13b': ('r13', 8), 'r13w': ('r13', 16), 'r13d': ('r13', 32), 'r13': ('r13', 64),
-            'r14b': ('r14', 8), 'r14w': ('r14', 16), 'r14d': ('r14', 32), 'r14': ('r14', 64),
-            'r15b': ('r15', 8), 'r15w': ('r15', 16), 'r15d': ('r15', 32), 'r15': ('r15', 64),
+            'al': ('rax', 8, 0), 'ah': ('rax', 8, 8), 'ax': ('rax', 16, 0), 'eax': ('rax', 32, 0), 'rax': ('rax', 64, 0),
+            'bl': ('rbx', 8, 0), 'bh': ('rbx', 8, 8), 'bx': ('rbx', 16, 0), 'ebx': ('rbx', 32, 0), 'rbx': ('rbx', 64, 0),
+            'cl': ('rcx', 8, 0), 'ch': ('rcx', 8, 8), 'cx': ('rcx', 16, 0), 'ecx': ('rcx', 32, 0), 'rcx': ('rcx', 64, 0),
+            'dl': ('rdx', 8, 0), 'dh': ('rdx', 8, 8), 'dx': ('rdx', 16, 0), 'edx': ('rdx', 32, 0), 'rdx': ('rdx', 64, 0),
+            'sil': ('rsi', 8, 0), 'si': ('rsi', 16, 0), 'esi': ('rsi', 32, 0), 'rsi': ('rsi', 64, 0),
+            'dil': ('rdi', 8, 0), 'di': ('rdi', 16, 0), 'edi': ('rdi', 32, 0), 'rdi': ('rdi', 64, 0),
+            'bpl': ('rbp', 8, 0), 'bp': ('rbp', 16, 0), 'ebp': ('rbp', 32, 0), 'rbp': ('rbp', 64, 0),
+            'spl': ('rsp', 8, 0), 'sp': ('rsp', 16, 0), 'esp': ('rsp', 32, 0), 'rsp': ('rsp', 64, 0),
+            'r8b': ('r8', 8, 0), 'r8w': ('r8', 16, 0), 'r8d': ('r8', 32, 0), 'r8': ('r8', 64, 0),
+            'r9b': ('r9', 8, 0), 'r9w': ('r9', 16, 0), 'r9d': ('r9', 32, 0), 'r9': ('r9', 64, 0),
+            'r10b': ('r10', 8, 0), 'r10w': ('r10', 16, 0), 'r10d': ('r10', 32, 0), 'r10': ('r10', 64, 0),
+            'r11b': ('r11', 8, 0), 'r11w': ('r11', 16, 0), 'r11d': ('r11', 32, 0), 'r11': ('r11', 64, 0),
+            'r12b': ('r12', 8, 0), 'r12w': ('r12', 16, 0), 'r12d': ('r12', 32, 0), 'r12': ('r12', 64, 0),
+            'r13b': ('r13', 8, 0), 'r13w': ('r13', 16, 0), 'r13d': ('r13', 32, 0), 'r13': ('r13', 64, 0),
+            'r14b': ('r14', 8, 0), 'r14w': ('r14', 16, 0), 'r14d': ('r14', 32, 0), 'r14': ('r14', 64, 0),
+            'r15b': ('r15', 8, 0), 'r15w': ('r15', 16, 0), 'r15d': ('r15', 32, 0), 'r15': ('r15', 64, 0),
         }
         regs = {name: 0 for name in ('rax', 'rbx', 'rcx', 'rdx', 'rsi', 'rdi', 'rbp', 'rsp',
                                      'r8', 'r9', 'r10', 'r11', 'r12', 'r13', 'r14', 'r15')}
         regs['rsp'] = 0x20000000
         stack = {}
+        mem_writes = {}
         zf = cf = sf = of = False
 
         def reg_info(reg_id):
@@ -77,16 +97,33 @@ class Resolver:
             return canon[name]
 
         def get_reg(reg_id):
-            base, bits = reg_info(reg_id)
-            return regs[base] & ((1 << bits) - 1)
+            base, bits, shift = reg_info(reg_id)
+            return (regs[base] >> shift) & ((1 << bits) - 1)
 
         def put_reg(reg_id, val):
-            base, bits = reg_info(reg_id)
+            base, bits, shift = reg_info(reg_id)
             mask = (1 << bits) - 1
             if bits == 64 or bits == 32:
                 regs[base] = val & mask
             else:
-                regs[base] = (regs[base] & ~mask) | (val & mask)
+                regs[base] = (regs[base] & ~(mask << shift)) | ((val & mask) << shift)
+
+        def read_mem(addr, size):
+            if any((addr + i) in mem_writes for i in range(size)):
+                base_val = self.memory(addr, size)
+                raw = bytearray(base_val.to_bytes(size, 'little'))
+                for i in range(size):
+                    if (addr + i) in mem_writes:
+                        raw[i] = mem_writes[addr + i]
+                return int.from_bytes(raw, 'little')
+            return self.memory(addr, size)
+
+        def write_mem(addr, size, val):
+            if not any(p[1] & 2 and p[3] <= addr and addr + size <= p[3] + p[6] for p in self.elf.loads):
+                raise ValueError(f'unsupported x86-64 IFUNC write to non-writable address {addr:#x}')
+            raw = (val & ((1 << (size * 8)) - 1)).to_bytes(size, 'little')
+            for i, b in enumerate(raw):
+                mem_writes[addr + i] = b
 
         def mem_addr(op, next_pc):
             m = op.mem
@@ -106,8 +143,16 @@ class Resolver:
                 return op.imm & 0xffffffffffffffff, op.size * 8
             if op.type == X86_OP_MEM:
                 addr = mem_addr(op, next_pc)
-                return self.memory(addr, op.size), op.size * 8
+                return read_mem(addr, op.size), op.size * 8
             raise ValueError('unsupported x86-64 IFUNC operand')
+
+        def write_op(op, next_pc, val):
+            if op.type == X86_OP_REG:
+                put_reg(op.reg, val)
+            elif op.type == X86_OP_MEM:
+                write_mem(mem_addr(op, next_pc), op.size, val)
+            else:
+                raise ValueError('unsupported x86-64 IFUNC destination operand')
 
         def set_logic(res, bits):
             nonlocal zf, cf, sf, of
@@ -163,7 +208,7 @@ class Resolver:
                 put_reg(ops[0].reg, mem_addr(ops[1], next_pc))
             elif m in ('mov', 'movabs'):
                 val, _ = read_op(ops[1], next_pc)
-                put_reg(ops[0].reg, val)
+                write_op(ops[0], next_pc, val)
             elif m == 'movzx':
                 val, _ = read_op(ops[1], next_pc)
                 put_reg(ops[0].reg, val)
@@ -172,11 +217,14 @@ class Resolver:
                 if val & (1 << (src_bits - 1)):
                     val |= ~((1 << src_bits) - 1)
                 put_reg(ops[0].reg, val)
+            elif m == 'not':
+                a, bits = read_op(ops[0], next_pc)
+                write_op(ops[0], next_pc, (~a) & ((1 << bits) - 1))
             elif m in ('xor', 'and', 'or'):
                 a, bits = read_op(ops[0], next_pc)
                 b, _ = read_op(ops[1], next_pc)
                 res = {'xor': a ^ b, 'and': a & b, 'or': a | b}[m]
-                put_reg(ops[0].reg, res)
+                write_op(ops[0], next_pc, res)
                 set_logic(res, bits)
             elif m in ('add', 'sub'):
                 a, bits = read_op(ops[0], next_pc)
@@ -186,7 +234,7 @@ class Resolver:
                 b &= mask
                 if m == 'add':
                     res = a + b
-                    put_reg(ops[0].reg, res)
+                    write_op(ops[0], next_pc, res)
                     sign = 1 << (bits - 1)
                     zf = (res & mask) == 0
                     sf = bool(res & sign)
@@ -194,8 +242,8 @@ class Resolver:
                     of = bool((~(a ^ b) & (a ^ res)) & sign)
                 else:
                     set_sub(a, b, bits)
-                    put_reg(ops[0].reg, a - b)
-            elif m in ('shr', 'shl'):
+                    write_op(ops[0], next_pc, a - b)
+            elif m in ('shr', 'shl', 'sar'):
                 a, bits = read_op(ops[0], next_pc)
                 cnt, _ = read_op(ops[1], next_pc)
                 mask = (1 << bits) - 1
@@ -208,6 +256,12 @@ class Resolver:
                         res = a >> cnt
                         if cnt == 1:
                             of = bool(a & sign)
+                    elif m == 'sar':
+                        signed = a - (1 << bits) if (a & sign) else a
+                        cf = bool((signed >> (cnt - 1)) & 1)
+                        res = (signed >> cnt) & mask
+                        if cnt == 1:
+                            of = False
                     else:
                         cf = bool((a >> (bits - cnt)) & 1)
                         res = (a << cnt) & mask
@@ -215,7 +269,7 @@ class Resolver:
                             of = bool(res & sign) != cf
                     zf = (res & mask) == 0
                     sf = bool(res & sign)
-                    put_reg(ops[0].reg, res)
+                    write_op(ops[0], next_pc, res)
             elif m == 'test':
                 a, bits = read_op(ops[0], next_pc)
                 b, _ = read_op(ops[1], next_pc)
@@ -250,9 +304,11 @@ class Resolver:
                     next_pc = ops[0].imm
             elif m == 'ret':
                 result = regs['rax']
+                if result == 0 and allow_null:
+                    return 0, mem_writes
                 if not any(p[1] & 1 and p[3] <= result < p[3] + p[5] for p in self.elf.loads):
                     raise ValueError('IFUNC did not return an executable address')
-                return result
+                return result, mem_writes
             else:
                 raise ValueError(f'unsupported x86-64 IFUNC instruction at {pc:#x}: {m} {ins.op_str}')
             pc = next_pc

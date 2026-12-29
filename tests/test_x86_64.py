@@ -536,6 +536,341 @@ int main(void) {{
             subprocess.run(['cc', '-Wall', '-Wextra', '-Werror', str(src), '-o', str(exe)], check=True)
             subprocess.run([str(exe)], check=True)
 
+    def test_x86_64_short_blocks_rsp_trailing_cf_and_direct_branch_redirection(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from aot.emit_x86_64 import lower_window_x86_64
+
+        # 1. rsp-using instruction (add rsp, 8 = 48 83 c4 08) + 4B fs load executes outside spill frame.
+        rsp_code = bytes.fromhex('64418b06' + '4883c408' + 'c3')  # mov eax, fs:[r14]; add rsp, 8; ret
+        with patch('aot.emit_x86_64.executable_sections', return_value=[(0x1000, rsp_code)]):
+            windows, _, _ = scan_x86_64(None)
+        self.assertEqual(len(windows), 1)
+        lines, _, _ = lower_window_x86_64(windows[0])
+        self.assertIn('.byte 72,131,196,8', lines)
+        self.assertLess(lines.index('popfq'), lines.index('.byte 72,131,196,8'))
+
+        # 2. Trailing 2B jmp absorbed with 3B fs load -> 5B window.
+        tail_jmp = bytes.fromhex('648b00' + 'eb00' + 'c3')  # mov eax, fs:[rax]; jmp 0x1005; ret
+        with patch('aot.emit_x86_64.executable_sections', return_value=[(0x1000, tail_jmp)]):
+            windows, _, _ = scan_x86_64(None)
+        self.assertEqual(len(windows), 1)
+        lines, _, _ = lower_window_x86_64(windows[0])
+        self.assertEqual(lines[-1], 'jmp Lelf_1005')
+
+        # 3. Direct branch redirection: 4B fs site followed by cmp eax, 4 targeted ONLY by direct jmp,
+        # including a 2B short jmp after a 6B je fallthrough!
+        # 0x1000: mov eax, fs:[r14] (4B: 64 41 8b 06)
+        # 0x1004: cmp eax, 4        (3B: 83 f8 04)   <- direct target of 0x100d & 0x1018
+        # 0x1007: je 0x101a         (6B: 0f 84 0d 00 00 00)
+        # 0x100d: jmp 0x1004        (2B: eb f5)      <- 2B short branch right after 6B je!
+        # 0x100f: nop; nop; nop; nop (4B)
+        # 0x1013: jmp 0x1004        (5B: e9 ec ff ff ff)
+        # 0x1018: nop; nop; ret     (3B: 90 90 c3)
+        redir_code = bytes.fromhex(
+            '64418b06'
+            '83f804'
+            '0f840d000000'
+            'ebf5'
+            '90909090'
+            'e9ecffffff'
+            '9090c3'
+        )
+        with patch('aot.emit_x86_64.executable_sections', return_value=[(0x1000, redir_code)]):
+            windows, _, _ = scan_x86_64(None)
+        redirs = {a for w in windows for a in w['interior_entries']}
+        self.assertIn(0x1004, redirs)
+        w0 = next(w for w in windows if w['address'] == 0x1000)
+        w0_lines, _, _ = lower_window_x86_64(w0, redirs)
+        self.assertIn('Lredir_1004:', w0_lines)
+        # Both branches targeting 0x1004 must emit jumps to Lredir_1004.
+        all_lines = []
+        for w in windows:
+            lns, _, _ = lower_window_x86_64(w, redirs)
+            all_lines.extend(lns)
+        self.assertEqual(sum(1 for ln in all_lines if ln == 'jmp Lredir_1004'), 2, all_lines)
+
+        # 4. If 0x1004 is a symbol (known_entries), redirection MUST NOT absorb it.
+        elf_fixed = SimpleNamespace(
+            symbols=[{'shndx': 1, 'value': 0x1004}], relocs=[], tag=lambda t: 0,
+        )
+        with patch('aot.emit_x86_64.executable_sections', return_value=[(0x1000, redir_code)]):
+            with self.assertRaisesRegex(ValueError, '5-byte patch window'):
+                scan_x86_64(elf_fixed)
+
+    def test_x86_64_ifunc_not_sar_high_byte_and_null_init_hook(self):
+        from types import SimpleNamespace
+        from aot.ifunc import Resolver
+        # endbr64; mov ecx, 0x1000; test ch, 0x10; je fail;
+        # mov esi, 0; not esi; and esi, 0x120; je fail;
+        # mov eax, -4; sar eax, 1; cmp eax, -2; jne fail;
+        # mov qword ptr [rip + 0x40], rax; lea rax, [rip + 0x20]; ret
+        code = bytes.fromhex(
+            'f30f1efa'                  # 0x1000: endbr64
+            'b900100000'                # 0x1004: mov ecx, 0x1000
+            'f6c510'                    # 0x1009: test ch, 0x10 (NZ -> je not taken)
+            '7424'                      # 0x100c: je 0x1032 (fail)
+            'be00000000'                # 0x100e: mov esi, 0
+            'f7d6'                      # 0x1013: not esi (0xffffffff)
+            '81e620010000'              # 0x1015: and esi, 0x120 (NZ)
+            '7415'                      # 0x101b: je 0x1032 (fail)
+            'b8fcffffff'                # 0x101d: mov eax, -4
+            'd1f8'                      # 0x1022: sar eax, 1 (-2)
+            '83f8fe'                    # 0x1024: cmp eax, -2 (Z)
+            '7509'                      # 0x1027: jne 0x1032 (fail)
+            '488d0507000000'            # 0x1029: lea rax, [rip + 7] -> 0x1037
+            'c3'                        # 0x1030: ret
+            '90'                        # 0x1031: nop
+            '31c0c3'                    # 0x1032: fail: xor eax, eax; ret
+            '9090'                      # 0x1035..0x1036
+            'c3'                        # 0x1037: target: ret
+        )
+        elf = SimpleNamespace(
+            machine=62, relocs=[], symbols=[],
+            loads=[(1, 5, 0, 0x1000, 0, len(code), len(code), 0x1000)],
+            read=lambda addr, size: code[addr - 0x1000:addr - 0x1000 + size],
+        )
+        self.assertEqual(Resolver(elf).resolve(0x1000), 0x1037)
+        # Null return (glibc init_cacheinfo style) allowed only when allow_null=True.
+        self.assertEqual(Resolver(elf).resolve(0x1032, allow_null=True), 0)
+        with self.assertRaisesRegex(ValueError, 'executable address'):
+            Resolver(elf).resolve(0x1032, allow_null=False)
+
+    @unittest.skipUnless(shutil.which('cc') and __import__('platform').machine() == 'x86_64'
+                         and __import__('sys').platform.startswith('linux'),
+                         'requires Linux x86-64 C compiler')
+    def test_x86_64_xsave_preserves_avx_ymm_registers_across_vzeroupper(self):
+        from aot.emit_x86_64 import save_frame_x86_64, restore_frame_x86_64, vec_helpers_x86_64
+        from aot.lower import X86_64_XSAVE_INIT_C
+        xsave_c = X86_64_XSAVE_INIT_C
+
+        asm = ['.intel_syntax noprefix', '.text', '.globl test_trampoline', 'test_trampoline:']
+        asm += save_frame_x86_64()
+        asm += ['call clobber_vectors']
+        asm += restore_frame_x86_64()
+        asm += ['ret', '.p2align 4']
+        asm += vec_helpers_x86_64()
+        # Linux ELF symbols do not have a leading underscore.
+        asm_text = '\n'.join(asm).replace('_aot_xsave_mask_lo', 'aot_xsave_mask_lo') + '\n'
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / 'tramp.S').write_text(asm_text)
+            (root / 'main.c').write_text(f'''
+#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+{xsave_c}
+extern void test_trampoline(void);
+void clobber_vectors(void) {{
+    /* Verify DF=0 inside native C helper even when guest had STD set. */
+    uint64_t rflags;
+    __asm__ volatile("pushfq; pop %0" : "=r"(rflags));
+    assert((rflags & (1ULL << 10)) == 0);
+    /* Clobber all XMMs and, if AVX is enabled, execute vzeroupper to wipe upper YMM halves. */
+    __asm__ volatile("pxor %%xmm0, %%xmm0; pxor %%xmm7, %%xmm7" ::: "xmm0", "xmm7");
+    if (aot_xsave_mask_lo & 4u) {{
+        __asm__ volatile(".byte 0xc5, 0xf8, 0x77"); /* vzeroupper */
+    }}
+}}
+static void run_sse_check(void) {{
+    uint64_t in0[2] = {{0x1122334455667788ULL, 0x99aabbccddeeff00ULL}};
+    uint64_t out0[2] = {{0, 0}};
+    uint64_t *out_ptr = out0;
+    uint64_t flags_after = 0;
+    __asm__ volatile(
+        "movdqu (%2), %%xmm0\\n"
+        "std\\n"
+        "call test_trampoline\\n"
+        "pushfq\\n"
+        "pop %0\\n"
+        "cld\\n"
+        "movdqu %%xmm0, (%1)\\n"
+        : "=&r"(flags_after) : "r"(out_ptr), "r"(in0) : "xmm0", "memory"
+    );
+    assert((flags_after & (1ULL << 10)) != 0); /* guest DF restored */
+    assert(memcmp(in0, out0, 16) == 0);
+}}
+static void run_avx_check(void) {{
+    uint64_t in0[4] = {{0x1111111111111111ULL, 0x2222222222222222ULL,
+                       0x3333333333333333ULL, 0x4444444444444444ULL}};
+    uint64_t in7[4] = {{0x5555555555555555ULL, 0x6666666666666666ULL,
+                       0x7777777777777777ULL, 0x8888888888888888ULL}};
+    uint64_t out0[4] = {{0}}, out7[4] = {{0}};
+    /* vmovdqu ymm0, [in0]; vmovdqu ymm7, [in7]; call test_trampoline; vmovdqu [out0], ymm0; vmovdqu [out7], ymm7 */
+    __asm__ volatile(
+        "vmovdqu (%2), %%ymm0\\n"
+        "vmovdqu (%3), %%ymm7\\n"
+        "call test_trampoline\\n"
+        "vmovdqu %%ymm0, (%0)\\n"
+        "vmovdqu %%ymm7, (%1)\\n"
+        :: "r"(out0), "r"(out7), "r"(in0), "r"(in7) : "xmm0", "xmm7", "memory"
+    );
+    assert(memcmp(in0, out0, 32) == 0);
+    assert(memcmp(in7, out7, 32) == 0);
+}}
+int main(void) {{
+    /* First test the SSE fallback path (aot_xsave_mask_lo == 0). */
+    aot_xsave_mask_lo = 0;
+    run_sse_check();
+    /* Now enable OSXSAVE detection and verify upper YMM halves survive vzeroupper. */
+    aot_init_xsave();
+    run_sse_check();
+    if (aot_xsave_mask_lo & 4u) {{
+        run_avx_check();
+    }}
+    return 0;
+}}
+''')
+            exe = root / 'xsave_test'
+            subprocess.run(['cc', '-mavx', '-no-pie', str(root / 'main.c'), str(root / 'tramp.S'), '-o', str(exe)], check=True)
+            subprocess.run([str(exe)], check=True)
+
+    @unittest.skipUnless(
+        __import__('sys').platform.startswith('linux')
+        and __import__('platform').machine() == 'x86_64'
+        and Path('/lib/x86_64-linux-gnu/libc.so.6').is_file()
+        and Path('/lib64/ld-linux-x86-64.so.2').is_file(),
+        'requires host x86-64 glibc and loader',
+    )
+    def test_x86_64_host_glibc_bootstrap_prepares_cleanly(self):
+        from aot.lower import extract_tid_offset
+        from aot.tunables import extract as extract_tunables
+        libc_path = Path('/lib/x86_64-linux-gnu/libc.so.6')
+        ld_path = Path('/lib64/ld-linux-x86-64.so.2')
+        libc_elf = ELF.from_file(libc_path, allow_tls=True, machines=(62,))
+        ld_elf = ELF.from_file(ld_path, allow_tls=True, machines=(62,))
+        tid_offset = extract_tid_offset(libc_elf)
+        self.assertGreater(tid_offset, 0)
+        self.assertLessEqual(tid_offset, 0x1000)
+        tunables = extract_tunables(ld_elf)
+        self.assertGreater(len(tunables), 10)
+        with tempfile.TemporaryDirectory() as temporary:
+            report = prepare_bundle(
+                libc_path,
+                Path(temporary) / 'glibc-x86-prepared',
+                [Path('/lib/x86_64-linux-gnu'), Path('/lib64')],
+                experimental=True,
+            )
+            self.assertEqual(report['architecture'], 'x86_64')
+            self.assertEqual(report['tid_offset'], tid_offset)
+            self.assertGreater(len(report['loader_tunables']), 10)
+            self.assertEqual(report['missing_required'], [])
+            # Verify init_cacheinfo's non-zero 1 MiB threshold (.quad 0x100000)
+            # was persisted into the emitted image.S rather than left as zero in .bss,
+            # and no JUMP_SLOT import carries a spurious non-zero addend.
+            mod_dir = report['native_build']['modules'][0]
+            image_s = (Path(temporary) / 'glibc-x86-prepared' / mod_dir / 'image.S').read_text()
+            self.assertIn('.quad 0x100000', image_s)
+            import re
+            self.assertIsNone(re.search(r'\.quad _aot_import_[A-Za-z0-9_]+[+-]\d+', image_s))
+            native_c = (Path(temporary) / 'glibc-x86-prepared' / 'native.c').read_text()
+            self.assertIn('g___libc_early_init(1);', native_c)
+            self.assertIn('#define AOT_TLS_STATIC_SIZE_OFFSET', native_c)
+
+    @unittest.skipUnless(shutil.which('cc') and __import__('sys').platform.startswith('linux'),
+                         'requires Linux C compiler')
+    def test_aot_brk_zeroes_shrunk_heap_before_regrow(self):
+        native_src = (ROOT / 'aot/native.c').read_text()
+        start = native_src.index('static pthread_mutex_t brk_lock')
+        end = native_src.index('\nstatic long aot_gettimeofday', start)
+        brk_src = native_src[start:end]
+        with tempfile.TemporaryDirectory() as temporary:
+            src = Path(temporary) / 'brk_test.c'
+            src.write_text(f'''
+#include <assert.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <string.h>
+#include <sys/mman.h>
+{brk_src}
+int main(void) {{
+    long base = aot_brk(0);
+    assert(base != 0);
+    long hi = aot_brk(base + 65536);
+    assert(hi == base + 65536);
+    memset((void *)base, 0xaa, 65536);
+    assert(aot_brk(base + 4096) == base + 4096);
+    assert(aot_brk(base + 65536) == base + 65536);
+    unsigned char *p = (unsigned char *)base;
+    for (int i = 0; i < 4096; i++) assert(p[i] == 0xaa);
+    for (int i = 4096; i < 65536; i++) assert(p[i] == 0);
+    return 0;
+}}
+''')
+            exe = Path(temporary) / 'brk_test'
+            subprocess.run(['cc', '-Wall', '-Wextra', '-Werror', str(src), '-lpthread', '-o', str(exe)], check=True)
+            subprocess.run([str(exe)], check=True)
+
+    def test_x86_64_call_absorption_tunable_shift_add_and_tid_rseq_bounds(self):
+        import struct
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from aot.emit_x86_64 import lower_window_x86_64
+        from aot.lower import extract_tid_offset, extract_rseq_offset
+        from aot.tunables import extract as extract_tunables
+
+        # 1. 4-byte %fs: sandwiched between two 5-byte direct calls (glibc 2.39 pattern).
+        # 0x1000: call 0x1020 (e8 1b 00 00 00)
+        # 0x1005: mov rdi, qword ptr fs:[rbx] (64 48 8b 3b)
+        # 0x1009: call 0x1020 (e8 12 00 00 00)
+        # 0x100e: jmp 0x1020  (eb 10)
+        call_code = bytes.fromhex('e81b000000' + '64488b3b' + 'e812000000' + 'eb10') + b'\x90' * 0x20 + b'\xc3'
+        with patch('aot.emit_x86_64.executable_sections', return_value=[(0x1000, call_code)]):
+            windows, _, _ = scan_x86_64(None)
+        self.assertEqual(len(windows), 1)
+        lines, _, _ = lower_window_x86_64(windows[0])
+        self.assertIn('call Lelf_1020', lines)
+        self.assertIn('cld', lines)
+
+        # 2. glibc 2.39 x86-64 tunable stride via shl 4; add; shl 3 (= 136 bytes).
+        # 0x1000: lea r9, [rip + 0xf9] (table at 0x1100)
+        # mov rax, rdi; shl rax, 4; add rax, rdi; shl rax, 3; lea rsi, [r9+rax]
+        # mov r8d, [rsi+0x30]; mov rax, [rsi+0x58]; cmp byte ptr [rsi+0x68], 0; ret
+        tun_code = bytes.fromhex(
+            '4c8d0df9000000'        # 0x1000 (7B): lea r9, [rip + 0xf9] -> 0x1100
+            '4889f8'                # mov rax, rdi
+            '48c1e004'              # shl rax, 4
+            '4801f8'                # add rax, rdi
+            '48c1e003'              # shl rax, 3
+            '498d3401'              # lea rsi, [r9 + rax]
+            '448b4630'              # mov r8d, dword ptr [rsi + 0x30]
+            '488b4658'              # mov rax, qword ptr [rsi + 0x58]
+            '807e6800'              # cmp byte ptr [rsi + 0x68], 0
+            'c3'
+        )
+        entry = bytearray(136)
+        entry[:18] = b'glibc.cpu.hwcaps\x00\x00'
+        struct.pack_into('<I', entry, 48, 3)
+        table_bytes = bytes(entry) + bytes(136)
+        mem = tun_code.ljust(0x100, b'\x90') + table_bytes
+        ld_elf = SimpleNamespace(
+            machine=62,
+            symbols=[{'name': '__tunable_get_val', 'shndx': 1, 'value': 0x1000, 'size': len(tun_code)}],
+            read=lambda addr, size: mem[addr - 0x1000:addr - 0x1000 + size],
+        )
+        entries = extract_tunables(ld_elf)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]['name'], 'glibc.cpu.hwcaps')
+
+        # 3. x86-64 TID offset out-of-bounds (0x1000 or 0xf00) must be rejected; rseq from sched_getcpu (0x924 -> 0x920).
+        self_bytes = bytes.fromhex('64488b042510000000c3')  # mov rax, fs:[0x10]; ret
+        bad_lock = bytes.fromhex('648b0c2500100000c3')      # mov ecx, fs:[0x1000]; ret
+        rseq_fn = bytes.fromhex('648b042524090000c3')       # mov eax, fs:[0x924]; ret
+        blob = self_bytes.ljust(0x20, b'\x90') + bad_lock.ljust(0x20, b'\x90') + rseq_fn
+        fake_libc = SimpleNamespace(
+            machine=62,
+            symbols=[
+                {'name': 'pthread_self', 'shndx': 1, 'value': 0x1000, 'size': len(self_bytes), 'version_hidden': False},
+                {'name': 'pthread_mutex_lock', 'shndx': 1, 'value': 0x1020, 'size': len(bad_lock), 'version_hidden': False},
+                {'name': 'sched_getcpu', 'shndx': 1, 'value': 0x1040, 'size': len(rseq_fn), 'version_hidden': False},
+            ],
+            read=lambda addr, size: blob[addr - 0x1000:addr - 0x1000 + size],
+        )
+        with self.assertRaisesRegex(ValueError, 'pthread descriptor layout'):
+            extract_tid_offset(fake_libc)
+        self.assertEqual(extract_rseq_offset(fake_libc), 0x920)
+
 
 if __name__ == '__main__':
     unittest.main()
