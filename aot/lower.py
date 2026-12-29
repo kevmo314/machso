@@ -4,7 +4,7 @@ from pathlib import Path
 # These expressions are compiled into each call site target, not a runtime dispatcher.
 OPERATIONS = {
     17: 'aot_getcwd(a,b)',
-    23: 'aot_result(dup((int)a))',
+    23: 'aot_dup(a)',
     24: 'aot_dup3(a,b,c)',
     25: 'aot_fcntl(a,b,c)',
     29: 'aot_ioctl(a,b,c)',
@@ -124,7 +124,7 @@ OPERATIONS_X86_64 = {
     22: 'aot_pipe2(a,0)',
     24: 'aot_result(sched_yield())',
     28: 'aot_madvise(a,b,c)',
-    32: 'aot_result(dup((int)a))',
+    32: 'aot_dup(a)',
     33: 'aot_dup2(a,b)',
     35: 'aot_nanosleep(a,b)',
     39: 'getpid()',

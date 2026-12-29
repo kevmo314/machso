@@ -257,9 +257,8 @@ static long aot_readlinkat(long dir, long path, long buffer, long size) {
     return aot_result(readlinkat(aot_dirfd(dir), (const char *)path, (char *)buffer, (size_t)(int)size));
 }
 #ifdef __APPLE__
-struct aot_dir_slot {
-    int in_use;
-    int fd;
+struct aot_dir_cursor {
+    int refcount;
     dev_t dev;
     ino_t ino;
     int logical_mode;
@@ -268,38 +267,118 @@ struct aot_dir_slot {
     uint64_t skip_to_idx;
     int64_t last_off;
     int has_last_off;
-    uint64_t lru;
     unsigned char *buf;
     size_t buf_pos;
     size_t buf_len;
 };
+struct aot_dir_binding {
+    int fd;
+    struct aot_dir_cursor *cursor;
+};
 static pthread_mutex_t aot_dir_lock = PTHREAD_MUTEX_INITIALIZER;
-static struct aot_dir_slot aot_dir_slots[32];
-static volatile int aot_dir_active_count;
-static uint64_t aot_dir_clock;
+static struct aot_dir_binding *aot_dir_bindings;
+static size_t aot_dir_count;
+static size_t aot_dir_cap;
+static void aot_dir_release_cursor(struct aot_dir_cursor *c) {
+    if (!c) return;
+    if (--c->refcount <= 0) {
+        free(c->buf);
+        free(c);
+    }
+}
+static int aot_dir_find_idx_locked(int fd) {
+    for (size_t i = 0; i < aot_dir_count; i++) {
+        if (aot_dir_bindings[i].fd == fd) return (int)i;
+    }
+    return -1;
+}
+static void aot_dir_unbind_locked(int fd) {
+    int idx = aot_dir_find_idx_locked(fd);
+    if (idx < 0) return;
+    struct aot_dir_cursor *c = aot_dir_bindings[idx].cursor;
+    aot_dir_bindings[idx] = aot_dir_bindings[aot_dir_count - 1];
+    __atomic_store_n(&aot_dir_count, aot_dir_count - 1, __ATOMIC_RELEASE);
+    aot_dir_release_cursor(c);
+}
+static int aot_dir_bind_locked(int fd, struct aot_dir_cursor *c) {
+    int idx = aot_dir_find_idx_locked(fd);
+    if (idx >= 0) {
+        if (aot_dir_bindings[idx].cursor == c) return 0;
+        struct aot_dir_cursor *old = aot_dir_bindings[idx].cursor;
+        c->refcount++;
+        aot_dir_bindings[idx].cursor = c;
+        aot_dir_release_cursor(old);
+        return 0;
+    }
+    if (aot_dir_count == aot_dir_cap) {
+        size_t next_cap = aot_dir_cap ? aot_dir_cap * 2 : 16;
+        struct aot_dir_binding *grown = realloc(aot_dir_bindings, next_cap * sizeof(*grown));
+        if (!grown) return -12;
+        aot_dir_bindings = grown;
+        aot_dir_cap = next_cap;
+    }
+    c->refcount++;
+    aot_dir_bindings[aot_dir_count].fd = fd;
+    aot_dir_bindings[aot_dir_count].cursor = c;
+    __atomic_store_n(&aot_dir_count, aot_dir_count + 1, __ATOMIC_RELEASE);
+    return 0;
+}
 static void aot_dir_invalidate(int fd) {
-    if (!__atomic_load_n(&aot_dir_active_count, __ATOMIC_ACQUIRE)) return;
+    if (!__atomic_load_n(&aot_dir_count, __ATOMIC_ACQUIRE)) return;
     pthread_mutex_lock(&aot_dir_lock);
-    for (int i = 0; i < 32; i++) {
-        if (aot_dir_slots[i].in_use && aot_dir_slots[i].fd == fd) {
-            free(aot_dir_slots[i].buf);
-            memset(&aot_dir_slots[i], 0, sizeof(aot_dir_slots[i]));
-            __atomic_sub_fetch(&aot_dir_active_count, 1, __ATOMIC_RELEASE);
-            break;
+    aot_dir_unbind_locked(fd);
+    pthread_mutex_unlock(&aot_dir_lock);
+}
+static void aot_dir_share(int oldfd, int newfd) {
+    if (oldfd == newfd) return;
+    struct stat st;
+    int is_dir = (fstat(newfd, &st) == 0 && S_ISDIR(st.st_mode));
+    if (!is_dir && !__atomic_load_n(&aot_dir_count, __ATOMIC_ACQUIRE)) return;
+    pthread_mutex_lock(&aot_dir_lock);
+    aot_dir_unbind_locked(newfd);
+    int idx = aot_dir_find_idx_locked(oldfd);
+    if (idx >= 0) {
+        struct aot_dir_cursor *c = aot_dir_bindings[idx].cursor;
+        if (is_dir && c->dev == st.st_dev && c->ino == st.st_ino) {
+            (void)aot_dir_bind_locked(newfd, c);
+        } else {
+            aot_dir_unbind_locked(oldfd);
+            idx = -1;
+        }
+    }
+    if (idx < 0 && is_dir) {
+        struct aot_dir_cursor *c = calloc(1, sizeof(*c));
+        if (c) {
+            c->dev = st.st_dev;
+            c->ino = st.st_ino;
+            if (aot_dir_bind_locked(oldfd, c) == 0) {
+                (void)aot_dir_bind_locked(newfd, c);
+            } else {
+                free(c);
+            }
         }
     }
     pthread_mutex_unlock(&aot_dir_lock);
 }
 #else
 static void aot_dir_invalidate(int fd) { (void)fd; }
+static void aot_dir_share(int oldfd, int newfd) { (void)oldfd; (void)newfd; }
 #endif
 static long aot_close(long fd) {
     aot_dir_invalidate((int)fd);
     return aot_result(close((int)fd));
 }
+static long aot_dup(long oldfd) {
+    int fd = dup((int)oldfd);
+    if (fd == -1) return -aot_linux_errno(errno);
+    aot_dir_share((int)oldfd, fd);
+    return fd;
+}
 static long aot_dup2(long oldfd, long newfd) {
-    if (oldfd != newfd) aot_dir_invalidate((int)newfd);
-    return aot_result(dup2((int)oldfd, (int)newfd));
+    int fd = dup2((int)oldfd, (int)newfd);
+    if (fd == -1) return -aot_linux_errno(errno);
+    aot_dir_share((int)oldfd, fd);
+    return fd;
 }
 static long aot_dup3(long oldfd, long newfd, long flags) {
     if (oldfd == newfd || (flags & ~02000000L)) return -22;
@@ -312,27 +391,25 @@ static long aot_dup3(long oldfd, long newfd, long flags) {
 }
 static long aot_lseek(long fd, long offset, long whence) {
 #ifdef __APPLE__
-    if (__atomic_load_n(&aot_dir_active_count, __ATOMIC_ACQUIRE)) {
+    if (__atomic_load_n(&aot_dir_count, __ATOMIC_ACQUIRE)) {
         struct stat st;
         if (fstat((int)fd, &st) == 0 && S_ISDIR(st.st_mode)) {
             pthread_mutex_lock(&aot_dir_lock);
-            struct aot_dir_slot *slot = NULL;
-            for (int i = 0; i < 32; i++) {
-                if (aot_dir_slots[i].in_use && aot_dir_slots[i].fd == (int)fd) {
-                    if (aot_dir_slots[i].dev == st.st_dev && aot_dir_slots[i].ino == st.st_ino)
-                        slot = &aot_dir_slots[i];
-                    else {
-                        free(aot_dir_slots[i].buf);
-                        memset(&aot_dir_slots[i], 0, sizeof(aot_dir_slots[i]));
-                        __atomic_sub_fetch(&aot_dir_active_count, 1, __ATOMIC_RELEASE);
-                    }
-                    break;
-                }
+            struct aot_dir_cursor *slot = NULL;
+            int idx = aot_dir_find_idx_locked((int)fd);
+            if (idx >= 0) {
+                if (aot_dir_bindings[idx].cursor->dev == st.st_dev &&
+                    aot_dir_bindings[idx].cursor->ino == st.st_ino)
+                    slot = aot_dir_bindings[idx].cursor;
+                else
+                    aot_dir_unbind_locked((int)fd);
             }
             if (slot) {
                 if ((int)whence == SEEK_SET) {
                     if (offset < 0) { pthread_mutex_unlock(&aot_dir_lock); return -22; }
                     if (slot->logical_mode) {
+                        /* On d_seekoff==0 filesystems (e.g. APFS), logical offsets are
+                         * entry indices; seekdir after deleting earlier entries may skip. */
                         if (lseek((int)fd, 0, SEEK_SET) == -1) {
                             int err = errno;
                             pthread_mutex_unlock(&aot_dir_lock);
@@ -382,7 +459,12 @@ static long aot_lseek(long fd, long offset, long whence) {
 }
 static long aot_fcntl(long fd, long cmd, long arg) {
     switch (cmd) {
-        case 0: return aot_result(fcntl((int)fd, F_DUPFD, (int)arg));
+        case 0: {
+            int nfd = fcntl((int)fd, F_DUPFD, (int)arg);
+            if (nfd == -1) return -aot_linux_errno(errno);
+            aot_dir_share((int)fd, nfd);
+            return nfd;
+        }
         case 1: return aot_result(fcntl((int)fd, F_GETFD));
         case 2: return aot_result(fcntl((int)fd, F_SETFD, (int)arg));
         case 3: {
@@ -401,7 +483,12 @@ static long aot_fcntl(long fd, long cmd, long arg) {
             if (arg & 04000) next |= O_NONBLOCK;
             return aot_result(fcntl((int)fd, F_SETFL, next));
         }
-        case 1030: return aot_result(fcntl((int)fd, F_DUPFD_CLOEXEC, (int)arg));
+        case 1030: {
+            int nfd = fcntl((int)fd, F_DUPFD_CLOEXEC, (int)arg);
+            if (nfd == -1) return -aot_linux_errno(errno);
+            aot_dir_share((int)fd, nfd);
+            return nfd;
+        }
         default: return -22;
     }
 }
@@ -941,42 +1028,31 @@ static long aot_getdents64(long fd, long dirp, long count) {
     if (!S_ISDIR(st.st_mode)) return -20; /* ENOTDIR */
 #ifdef __APPLE__
     pthread_mutex_lock(&aot_dir_lock);
-    struct aot_dir_slot *slot = NULL;
-    int free_idx = -1, lru_idx = 0;
-    for (int i = 0; i < 32; i++) {
-        if (aot_dir_slots[i].in_use) {
-            if (aot_dir_slots[i].fd == (int)fd) { slot = &aot_dir_slots[i]; break; }
-            if (aot_dir_slots[i].lru < aot_dir_slots[lru_idx].lru) lru_idx = i;
-        } else if (free_idx < 0) {
-            free_idx = i;
+    struct aot_dir_cursor *slot = NULL;
+    int idx = aot_dir_find_idx_locked((int)fd);
+    if (idx >= 0) {
+        struct aot_dir_cursor *cand = aot_dir_bindings[idx].cursor;
+        if (cand->dev == st.st_dev && cand->ino == st.st_ino) {
+            slot = cand;
+        } else {
+            aot_dir_unbind_locked((int)fd);
         }
     }
     if (!slot) {
-        int idx = free_idx >= 0 ? free_idx : lru_idx;
-        slot = &aot_dir_slots[idx];
-        unsigned char *buf = slot->buf ? slot->buf : malloc(8192);
-        if (!buf) { pthread_mutex_unlock(&aot_dir_lock); return -12; }
-        int was_in_use = slot->in_use;
-        memset(slot, 0, sizeof(*slot));
-        slot->in_use = 1;
-        slot->fd = (int)fd;
+        slot = calloc(1, sizeof(*slot));
+        if (!slot) { pthread_mutex_unlock(&aot_dir_lock); return -12; }
         slot->dev = st.st_dev;
         slot->ino = st.st_ino;
-        slot->buf = buf;
-        if (!was_in_use) __atomic_add_fetch(&aot_dir_active_count, 1, __ATOMIC_RELEASE);
-    } else if (slot->dev != st.st_dev || slot->ino != st.st_ino) {
-        slot->dev = st.st_dev;
-        slot->ino = st.st_ino;
-        slot->logical_mode = 0;
-        slot->eof = 0;
-        slot->logical_idx = 0;
-        slot->skip_to_idx = 0;
-        slot->last_off = 0;
-        slot->has_last_off = 0;
-        slot->buf_pos = 0;
-        slot->buf_len = 0;
+        if (aot_dir_bind_locked((int)fd, slot) != 0) {
+            free(slot);
+            pthread_mutex_unlock(&aot_dir_lock);
+            return -12;
+        }
     }
-    slot->lru = ++aot_dir_clock;
+    if (!slot->buf) {
+        slot->buf = malloc(8192);
+        if (!slot->buf) { pthread_mutex_unlock(&aot_dir_lock); return -12; }
+    }
     unsigned char *out = (unsigned char *)dirp;
     size_t written = 0;
     for (;;) {
@@ -1300,6 +1376,9 @@ static void aot_fill_linux_termios(const struct termios *t, struct linux_termios
     if (t->c_cflag & PARODD) cfl |= 0x200;
     if (t->c_cflag & HUPCL) cfl |= 0x400;
     if (t->c_cflag & CLOCAL) cfl |= 0x800;
+#ifdef CRTSCTS
+    if (t->c_cflag & CRTSCTS) cfl |= 0x80000000U;
+#endif
     uint32_t ispd = aot_host_speed_to_bps(cfgetispeed(t));
     uint32_t ospd = aot_host_speed_to_bps(cfgetospeed(t));
     cfl |= aot_bps_to_linux_cbaud(ospd);
@@ -1311,6 +1390,15 @@ static void aot_fill_linux_termios(const struct termios *t, struct linux_termios
     if (t->c_lflag & ECHONL) lfl |= 0x40;
     if (t->c_lflag & NOFLSH) lfl |= 0x80;
     if (t->c_lflag & TOSTOP) lfl |= 0x100;
+#ifdef ECHOCTL
+    if (t->c_lflag & ECHOCTL) lfl |= 0x200;
+#endif
+#ifdef ECHOPRT
+    if (t->c_lflag & ECHOPRT) lfl |= 0x400;
+#endif
+#ifdef ECHOKE
+    if (t->c_lflag & ECHOKE) lfl |= 0x800;
+#endif
     if (t->c_lflag & IEXTEN) lfl |= 0x8000;
     dst->c_iflag = ifl;
     dst->c_oflag = ofl;
@@ -1485,6 +1573,7 @@ static long aot_sysinfo(long out) {
         host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm, &cnt) == KERN_SUCCESS) {
         dst->freeram = ((uint64_t)vm.free_count + (uint64_t)vm.inactive_count) * (uint64_t)page_sz;
     }
+    mach_port_deallocate(mach_task_self(), host);
     int mib_procs[3] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL};
     size_t proc_sz = 0;
     if (sysctl(mib_procs, 3, NULL, &proc_sz, NULL, 0) == 0 && proc_sz >= sizeof(struct kinfo_proc)) {

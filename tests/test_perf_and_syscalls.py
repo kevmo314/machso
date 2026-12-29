@@ -243,10 +243,12 @@ int main(void) {{
     assert(pthread_join(th2, NULL) == 0);
 
     /* statx, statfs, fstatfs, flock, utimensat, fchmodat, linkat */
+    struct linux_stat root_st;
+    assert(aot_newfstatat(0xffffff9cL, (long)"/", (long)&root_st, 0) == 0);
     struct linux_statx stx;
     assert(aot_statx(0xffffff9cL, (long)"/", 0x800, 0x7ff, (long)&stx) == 0);
     assert(S_ISDIR(stx.stx_mode) && (stx.stx_mask & 0x7ffU) == 0x7ffU);
-    assert(aot_linux_makedev(stx.stx_dev_major, stx.stx_dev_minor) == st.st_dev);
+    assert(aot_linux_makedev(stx.stx_dev_major, stx.stx_dev_minor) == root_st.st_dev);
     assert(aot_statx(0xffffff9cL, (long)"/", 0x6000, 0x7ff, (long)&stx) == -22);
     assert(aot_statx(0xffffff9cL, (long)"/", 0, 0x80000000L, (long)&stx) == -22);
     assert(aot_statx(0xffffff9cL, (long)"", 0x1000, 0x7ff, (long)&stx) == 0);
@@ -289,8 +291,8 @@ int main(void) {{
     memset(&raw_t, 0, sizeof(raw_t));
     raw_t.c_iflag = ICRNL | IXON | IXOFF;
     raw_t.c_oflag = OPOST | ONLCR;
-    raw_t.c_cflag = CS8 | CREAD | CLOCAL;
-    raw_t.c_lflag = ISIG | ICANON | ECHO | IEXTEN;
+    raw_t.c_cflag = CS8 | CREAD | CLOCAL | CRTSCTS;
+    raw_t.c_lflag = ISIG | ICANON | ECHO | ECHOCTL | ECHOKE | IEXTEN;
     raw_t.c_cc[VINTR] = 3;
 #ifdef _POSIX_VDISABLE
     raw_t.c_cc[VQUIT] = _POSIX_VDISABLE;
@@ -305,8 +307,8 @@ int main(void) {{
     assert(lt2.c_iflag == (0x100U | 0x400U | 0x1000U));
     assert(lt2.c_oflag == (0x1U | 0x4U));
     assert((lt2.c_cflag & 0xfffU) == (0x30U | 0x80U | 0x800U | 0x2U));
-    assert((lt2.c_cflag & 0x100fU) == 0x1002U);
-    assert(lt2.c_lflag == (0x1U | 0x2U | 0x8U | 0x8000U));
+    assert((lt2.c_cflag & 0x8000100fU) == 0x80001002U);
+    assert(lt2.c_lflag == (0x1U | 0x2U | 0x8U | 0x200U | 0x800U | 0x8000U));
     assert(lt2.c_ispeed == 115200U && lt2.c_ospeed == 115200U);
     assert(lt2.c_cc[0] == 3 && lt2.c_cc[1] == 0 && lt2.c_cc[4] == 4 && lt2.c_cc[5] == 5 && lt2.c_cc[6] == 1);
 
@@ -386,6 +388,70 @@ int main(void) {{
     }}
     assert(rseen == 8);
     aot_close(dfd);
+
+    /* Failed dup2 mid-iteration must NOT drop buffered entries, and dup/F_DUPFD must share cursor */
+    int dfd2 = open(dpath, O_RDONLY | O_DIRECTORY);
+    assert(dfd2 >= 0);
+    unsigned char tiny_one[32];
+    long g1 = aot_getdents64(dfd2, (long)tiny_one, sizeof(tiny_one));
+    assert(g1 > 0);
+    assert(aot_dup2(-1, dfd2) == -9); /* failed dup2(-1, dfd2) must preserve cursor */
+    int dfd2_dup = (int)aot_dup(dfd2);
+    assert(dfd2_dup >= 0);
+    int dfd2_fdup = (int)aot_fcntl(dfd2, 0, 0);
+    assert(dfd2_fdup >= 0);
+    int shared_seen = 0;
+    size_t p1 = 0;
+    while (p1 < (size_t)g1) {{ uint16_t rl1; memcpy(&rl1, tiny_one + p1 + 16, 2); shared_seen++; p1 += rl1; }}
+    int fds_cycle[3] = {{dfd2, dfd2_dup, dfd2_fdup}};
+    for (int turn = 0; ; turn++) {{
+        long got = aot_getdents64(fds_cycle[turn % 3], (long)tiny_one, sizeof(tiny_one));
+        assert(got >= 0);
+        if (got == 0) break;
+        size_t pos = 0;
+        while (pos < (size_t)got) {{ uint16_t rl1; memcpy(&rl1, tiny_one + pos + 16, 2); shared_seen++; pos += rl1; }}
+    }}
+    assert(shared_seen == 8);
+    aot_close(dfd2);
+    aot_close(dfd2_dup);
+    aot_close(dfd2_fdup);
+
+    /* >32 concurrently open directories with tiny buffers must never evict active cursors */
+    int many_fds[36];
+    int many_counts[36];
+    int64_t many_prev[36];
+    for (int i = 0; i < 36; i++) {{
+        many_fds[i] = open(dpath, O_RDONLY | O_DIRECTORY);
+        assert(many_fds[i] >= 0);
+        many_counts[i] = 0;
+        many_prev[i] = 0;
+    }}
+    int active = 36;
+    while (active > 0) {{
+        active = 0;
+        for (int i = 0; i < 36; i++) {{
+            if (many_fds[i] < 0) continue;
+            long got = aot_getdents64(many_fds[i], (long)tiny_one, sizeof(tiny_one));
+            assert(got >= 0);
+            if (got == 0) {{
+                aot_close(many_fds[i]);
+                many_fds[i] = -1;
+            }} else {{
+                active++;
+                size_t pos = 0;
+                while (pos < (size_t)got) {{
+                    int64_t d_off; uint16_t rl1;
+                    memcpy(&d_off, tiny_one + pos + 8, 8);
+                    memcpy(&rl1, tiny_one + pos + 16, 2);
+                    assert(d_off > many_prev[i]);
+                    many_prev[i] = d_off;
+                    many_counts[i]++;
+                    pos += rl1;
+                }}
+            }}
+        }}
+    }}
+    for (int i = 0; i < 36; i++) assert(many_counts[i] == 8);
     for (int i = 0; i < 6; i++) {{
         char child[512];
         snprintf(child, sizeof(child), "%s/f%d", dpath, i);
