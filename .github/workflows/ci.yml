@@ -240,11 +240,24 @@ jobs:
               libc.memset(b, 0xaa, 100000)
           for b in reversed(blocks):
               libc.free(b)
-          for _ in range(8):
-              c = libc.calloc(1, 100000)
+          zeroed = [libc.calloc(1, 100000) for _ in range(8)]
+          for c in zeroed:
               assert c
               assert ctypes.string_at(c, 100000) == b'\x00' * 100000, 'calloc returned dirty memory'
+          for c in zeroed:
               libc.free(c)
+          libc.sysconf.argtypes = [ctypes.c_int]
+          libc.sysconf.restype = ctypes.c_long
+          assert libc.sysconf(84) >= 1  # _SC_NPROCESSORS_ONLN via sched_getaffinity
+          libc.opendir.argtypes = [ctypes.c_char_p]
+          libc.opendir.restype = ctypes.c_void_p
+          libc.readdir.argtypes = [ctypes.c_void_p]
+          libc.readdir.restype = ctypes.c_void_p
+          libc.closedir.argtypes = [ctypes.c_void_p]
+          d = libc.opendir(b'/tmp')
+          assert d
+          assert libc.readdir(d)
+          assert libc.closedir(d) == 0
           assert libc.getpid() == os.getpid()
           assert libc.pthread_self() != 0
           print(f'Executed build/glibc-x86_64.dylib live under Rosetta x86_64 (glibc {ver}, incl. memcpy/memmove/memset up to 1 MiB)!', flush=True)

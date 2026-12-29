@@ -112,23 +112,36 @@ class PerfAndSyscallsTests(unittest.TestCase):
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <dirent.h>
 #include <limits.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sched.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <sys/types.h>
 #include <sys/uio.h>
 #include <sys/utsname.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 #ifdef __APPLE__
 #include <dlfcn.h>
+#include <sys/mount.h>
+#include <sys/sysctl.h>
+extern ssize_t __getdirentries64(int fd, void *buf, size_t bufsize, off_t *position);
+#else
+#include <sys/statfs.h>
+#include <sys/sysmacros.h>
 #endif
 #define AOT_TID_OFFSET 0x670
 static unsigned char fake_tp[0x1000];
@@ -222,6 +235,66 @@ int main(void) {{
     }}
     assert(child_tid == 0);
     assert(pthread_join(th2, NULL) == 0);
+
+    /* statx, statfs, fstatfs, flock, utimensat, fchmodat, linkat */
+    struct linux_statx stx;
+    assert(aot_statx(0xffffff9cL, (long)"/", 0x800, 0x7ff, (long)&stx) == 0);
+    assert(S_ISDIR(stx.stx_mode) && (stx.stx_mask & 0x7ffU) == 0x7ffU);
+    assert(aot_statx(0xffffff9cL, (long)"", 0x1000, 0x7ff, (long)&stx) == 0);
+    assert(S_ISDIR(stx.stx_mode));
+    struct linux_statfs sfs;
+    assert(aot_statfs((long)"/", (long)&sfs) == 0 && sfs.f_bsize > 0);
+
+    char fpath[] = "/tmp/machso_abi_file_XXXXXX";
+    int tfd = mkstemp(fpath);
+    assert(tfd >= 0);
+    assert(aot_fstatfs(tfd, (long)&sfs) == 0 && sfs.f_bsize > 0);
+    assert(aot_flock(tfd, LOCK_EX | LOCK_NB) == 0);
+    assert(aot_flock(tfd, LOCK_UN) == 0);
+    assert(aot_flock(tfd, 0x1000) == -22);
+    assert(aot_fchmodat(0xffffff9cL, (long)fpath, 0600, 0) == 0);
+    struct linux_timespec ut[2] = {{{{1700000000, 0}}, {{0, 0x3ffffffeL}}}};
+    assert(aot_utimensat(tfd, 0, (long)ut, 0) == 0);
+    assert(aot_ioctl(tfd, 0x5451, 0) == 0); /* FIOCLEX */
+    assert(aot_fcntl(tfd, 1, 0) == FD_CLOEXEC);
+    assert(aot_ioctl(tfd, 0x5450, 0) == 0); /* FIONCLEX */
+    assert(aot_fcntl(tfd, 1, 0) == 0);
+    assert(aot_ioctl(tfd, 0x5401, (long)&sfs) == -25); /* TCGETS on regular file -> ENOTTY */
+    close(tfd);
+    unlink(fpath);
+
+    /* poll, ppoll, ioctl FIONREAD on a pipe */
+    int pfds[2] = {{-1, -1}};
+    assert(aot_pipe2((long)pfds, 02000000) == 0);
+    assert(write(pfds[1], "hi", 2) == 2);
+    int avail = 0;
+    assert(aot_ioctl(pfds[0], 0x541b, (long)&avail) == 0 && avail == 2);
+    struct linux_pollfd pfd = {{pfds[0], 0x001, 0}};
+    assert(aot_poll((long)&pfd, 1, 100) == 1 && (pfd.revents & 0x001));
+    struct linux_timespec pto = {{0, 1000000}};
+    pfd.revents = 0;
+    assert(aot_ppoll((long)&pfd, 1, (long)&pto, 0, 8) == 1 && (pfd.revents & 0x001));
+    close(pfds[0]); close(pfds[1]);
+
+    /* getrusage, sysinfo, sched_getaffinity, getpriority, prctl, rt_sigprocmask, kill(0) */
+    struct linux_rusage ru;
+    assert(aot_getrusage(0, (long)&ru) == 0);
+    assert(aot_getrusage(99, (long)&ru) == -22);
+    struct linux_sysinfo si;
+    assert(aot_sysinfo((long)&si) == 0 && si.mem_unit == 1);
+    unsigned long mask[2] = {{0, 0}};
+    long aff = aot_sched_getaffinity(0, sizeof(mask), (long)mask);
+    assert(aff >= (long)sizeof(unsigned long) && (mask[0] & 1UL) == 1UL);
+    long prio = aot_getpriority(0, 0);
+    assert(prio >= 1 && prio <= 40);
+    assert(aot_prctl(3, 0, 0, 0, 0) == 1);
+    uint64_t oldmask = 0, newmask = (UINT64_C(1) << (10 - 1)); /* Linux SIGUSR1 */
+    assert(aot_rt_sigprocmask(0, (long)&newmask, (long)&oldmask, 8) == 0);
+    uint64_t curmask = 0;
+    assert(aot_rt_sigprocmask(0, 0, (long)&curmask, 8) == 0 && (curmask & newmask) == newmask);
+    assert(aot_rt_sigprocmask(2, (long)&oldmask, 0, 8) == 0);
+    assert(aot_kill(getpid(), 0) == 0);
+    assert(aot_tgkill(getpid(), 42, 0) == 0);
     return 0;
 }}
 ''')

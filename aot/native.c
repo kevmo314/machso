@@ -8,6 +8,13 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <sched.h>
+#include <signal.h>
+#include <poll.h>
+#include <termios.h>
+#include <dirent.h>
+#include <sys/types.h>
+#include <sys/file.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -20,6 +27,12 @@
 #include <crt_externs.h>
 #ifdef __APPLE__
 #include <dlfcn.h>
+#include <sys/mount.h>
+#include <sys/sysctl.h>
+extern ssize_t __getdirentries64(int fd, void *buf, size_t bufsize, off_t *position);
+#else
+#include <sys/statfs.h>
+#include <sys/sysmacros.h>
 #endif
 
 struct tlv { void *(*address)(struct tlv *); uintptr_t key, offset; };
@@ -589,6 +602,563 @@ static long aot_prlimit(long pid, long resource, long newer, long older) {
         if (setrlimit(native,&limits)) return -aot_linux_errno(errno);
     }
     return 0;
+}
+struct linux_statx_timestamp { int64_t tv_sec; uint32_t tv_nsec; int32_t pad; };
+struct linux_statx {
+    uint32_t stx_mask;
+    uint32_t stx_blksize;
+    uint64_t stx_attributes;
+    uint32_t stx_nlink;
+    uint32_t stx_uid;
+    uint32_t stx_gid;
+    uint16_t stx_mode;
+    uint16_t pad0;
+    uint64_t stx_ino;
+    uint64_t stx_size;
+    uint64_t stx_blocks;
+    uint64_t stx_attributes_mask;
+    struct linux_statx_timestamp stx_atime;
+    struct linux_statx_timestamp stx_btime;
+    struct linux_statx_timestamp stx_ctime;
+    struct linux_statx_timestamp stx_mtime;
+    uint32_t stx_rdev_major;
+    uint32_t stx_rdev_minor;
+    uint32_t stx_dev_major;
+    uint32_t stx_dev_minor;
+    uint64_t pad1[14];
+};
+_Static_assert(sizeof(struct linux_statx) == 256, "struct linux_statx must be 256 bytes");
+static long aot_statx(long dir, long path, long flags, long mask, long out) {
+    (void)mask;
+    if (!path || !out) return -14;
+    if (flags & ~(0x100L | 0x800L | 0x1000L | 0x2000L | 0x4000L)) return -22;
+    struct stat st;
+    int rc;
+    int native_dir = aot_dirfd(dir);
+    if ((flags & 0x1000L) && *(const char *)path == '\0') {
+        if ((int)dir == -100) rc = fstatat(AT_FDCWD, ".", &st, 0);
+        else rc = fstat(native_dir, &st);
+    } else {
+        int native_flags = (flags & 0x100L) ? AT_SYMLINK_NOFOLLOW : 0;
+        rc = fstatat(native_dir, (const char *)path, &st, native_flags);
+    }
+    if (rc == -1) return -aot_linux_errno(errno);
+    struct linux_statx *dst = (void *)out;
+    memset(dst, 0, sizeof(*dst));
+    dst->stx_mask = 0x7ffU; /* STATX_BASIC_STATS */
+    dst->stx_blksize = (uint32_t)st.st_blksize;
+    dst->stx_nlink = (uint32_t)st.st_nlink;
+    dst->stx_uid = (uint32_t)st.st_uid;
+    dst->stx_gid = (uint32_t)st.st_gid;
+    dst->stx_mode = (uint16_t)st.st_mode;
+    dst->stx_ino = (uint64_t)st.st_ino;
+    dst->stx_size = (uint64_t)st.st_size;
+    dst->stx_blocks = (uint64_t)st.st_blocks;
+#ifdef __APPLE__
+    dst->stx_atime.tv_sec = st.st_atimespec.tv_sec; dst->stx_atime.tv_nsec = (uint32_t)st.st_atimespec.tv_nsec;
+    dst->stx_ctime.tv_sec = st.st_ctimespec.tv_sec; dst->stx_ctime.tv_nsec = (uint32_t)st.st_ctimespec.tv_nsec;
+    dst->stx_mtime.tv_sec = st.st_mtimespec.tv_sec; dst->stx_mtime.tv_nsec = (uint32_t)st.st_mtimespec.tv_nsec;
+    dst->stx_btime.tv_sec = st.st_birthtimespec.tv_sec; dst->stx_btime.tv_nsec = (uint32_t)st.st_birthtimespec.tv_nsec;
+    dst->stx_mask |= 0x800U; /* STATX_BTIME */
+#else
+    dst->stx_atime.tv_sec = st.st_atim.tv_sec; dst->stx_atime.tv_nsec = (uint32_t)st.st_atim.tv_nsec;
+    dst->stx_ctime.tv_sec = st.st_ctim.tv_sec; dst->stx_ctime.tv_nsec = (uint32_t)st.st_ctim.tv_nsec;
+    dst->stx_mtime.tv_sec = st.st_mtim.tv_sec; dst->stx_mtime.tv_nsec = (uint32_t)st.st_mtim.tv_nsec;
+#endif
+    dst->stx_rdev_major = (uint32_t)major(st.st_rdev);
+    dst->stx_rdev_minor = (uint32_t)minor(st.st_rdev);
+    dst->stx_dev_major = (uint32_t)major(st.st_dev);
+    dst->stx_dev_minor = (uint32_t)minor(st.st_dev);
+    return 0;
+}
+struct linux_statfs {
+    int64_t f_type;
+    int64_t f_bsize;
+    uint64_t f_blocks;
+    uint64_t f_bfree;
+    uint64_t f_bavail;
+    uint64_t f_files;
+    uint64_t f_ffree;
+    int32_t f_fsid[2];
+    int64_t f_namelen;
+    int64_t f_frsize;
+    int64_t f_flags;
+    int64_t f_spare[4];
+};
+_Static_assert(sizeof(struct linux_statfs) == 120, "struct linux_statfs must be 120 bytes");
+static void aot_fill_linux_statfs(struct linux_statfs *dst, const struct statfs *src) {
+    memset(dst, 0, sizeof(*dst));
+    dst->f_type = (int64_t)src->f_type;
+    dst->f_bsize = (int64_t)src->f_bsize;
+    dst->f_blocks = (uint64_t)src->f_blocks;
+    dst->f_bfree = (uint64_t)src->f_bfree;
+    dst->f_bavail = (uint64_t)src->f_bavail;
+    dst->f_files = (uint64_t)src->f_files;
+    dst->f_ffree = (uint64_t)src->f_ffree;
+#ifdef __APPLE__
+    dst->f_fsid[0] = src->f_fsid.val[0];
+    dst->f_fsid[1] = src->f_fsid.val[1];
+    dst->f_namelen = 255;
+    dst->f_frsize = (int64_t)src->f_bsize;
+    dst->f_flags = (int64_t)src->f_flags;
+#else
+    dst->f_namelen = (int64_t)src->f_namelen;
+    dst->f_frsize = (int64_t)src->f_frsize;
+    dst->f_flags = (int64_t)src->f_flags;
+#endif
+}
+static long aot_statfs(long path, long out) {
+    if (!path || !out) return -14;
+    struct statfs st;
+    if (statfs((const char *)path, &st) == -1) return -aot_linux_errno(errno);
+    aot_fill_linux_statfs((struct linux_statfs *)out, &st);
+    return 0;
+}
+static long aot_fstatfs(long fd, long out) {
+    if (!out) return -14;
+    struct statfs st;
+    if (fstatfs((int)fd, &st) == -1) return -aot_linux_errno(errno);
+    aot_fill_linux_statfs((struct linux_statfs *)out, &st);
+    return 0;
+}
+static long aot_fchmodat(long dir, long path, long mode, long flags) {
+    if (!path) return -14;
+    if (flags & ~0x100L) return -22;
+    return aot_result(fchmodat(aot_dirfd(dir), (const char *)path, (mode_t)mode,
+                               (flags & 0x100L) ? AT_SYMLINK_NOFOLLOW : 0));
+}
+static long aot_fchownat(long dir, long path, long uid, long gid, long flags) {
+    if (!path) return -14;
+    if (flags & ~(0x100L | 0x1000L)) return -22;
+    int native_dir = aot_dirfd(dir);
+    if ((flags & 0x1000L) && *(const char *)path == '\0') {
+        if ((int)dir == -100) return aot_result(fchownat(AT_FDCWD, ".", (uid_t)uid, (gid_t)gid, 0));
+        return aot_result(fchown(native_dir, (uid_t)uid, (gid_t)gid));
+    }
+    return aot_result(fchownat(native_dir, (const char *)path, (uid_t)uid, (gid_t)gid,
+                               (flags & 0x100L) ? AT_SYMLINK_NOFOLLOW : 0));
+}
+static long aot_linkat(long olddir, long oldpath, long newdir, long newpath, long flags) {
+    if (!oldpath || !newpath) return -14;
+    if (flags & ~0x400L) return -22;
+    return aot_result(linkat(aot_dirfd(olddir), (const char *)oldpath,
+                             aot_dirfd(newdir), (const char *)newpath,
+                             (flags & 0x400L) ? AT_SYMLINK_FOLLOW : 0));
+}
+static long aot_utimensat(long dir, long path, long times_ptr, long flags) {
+    if (flags & ~0x100L) return -22;
+    struct timespec ts[2];
+    const struct timespec *tsp = NULL;
+    if (times_ptr) {
+        const struct linux_timespec *in = (const void *)times_ptr;
+        for (int i = 0; i < 2; i++) {
+            if (in[i].nanoseconds == 0x3fffffffL) {
+                ts[i].tv_sec = 0;
+                ts[i].tv_nsec = UTIME_NOW;
+            } else if (in[i].nanoseconds == 0x3ffffffeL) {
+                ts[i].tv_sec = 0;
+                ts[i].tv_nsec = UTIME_OMIT;
+            } else if (in[i].nanoseconds < 0 || in[i].nanoseconds >= 1000000000L) {
+                return -22;
+            } else {
+                ts[i].tv_sec = (time_t)in[i].seconds;
+                ts[i].tv_nsec = (long)in[i].nanoseconds;
+            }
+        }
+        tsp = ts;
+    }
+    if (!path) {
+        if (flags) return -22;
+        return aot_result(futimens((int)dir, tsp));
+    }
+    return aot_result(utimensat(aot_dirfd(dir), (const char *)path, tsp,
+                                (flags & 0x100L) ? AT_SYMLINK_NOFOLLOW : 0));
+}
+static long aot_flock(long fd, long op) {
+    if (op & ~(long)(LOCK_SH | LOCK_EX | LOCK_NB | LOCK_UN)) return -22;
+    return aot_result(flock((int)fd, (int)op));
+}
+static long aot_getdents64(long fd, long dirp, long count) {
+    if (!dirp) return -14;
+    if (count < 24) return -22;
+#ifdef __APPLE__
+    size_t chunk = (size_t)count > 65536 ? 65536 : (size_t)count;
+    unsigned char stack_buf[4096];
+    unsigned char *tmp = chunk <= sizeof(stack_buf) ? stack_buf : malloc(chunk);
+    if (!tmp) return -12;
+    unsigned char *out = (unsigned char *)dirp;
+    size_t written = 0;
+    for (;;) {
+        off_t pos = 0;
+        ssize_t n = __getdirentries64((int)fd, tmp, chunk, &pos);
+        if (n < 0) {
+            int err = errno;
+            if (tmp != stack_buf) free(tmp);
+            return -aot_linux_errno(err);
+        }
+        if (n == 0) break;
+        off_t cur_off = lseek((int)fd, 0, SEEK_CUR);
+        size_t off = 0;
+        while (off < (size_t)n) {
+            const struct dirent *ent = (const struct dirent *)(tmp + off);
+            if (ent->d_reclen == 0 || off + ent->d_reclen > (size_t)n) break;
+            if (ent->d_ino != 0) {
+                size_t namlen = ent->d_namlen;
+                size_t reclen = (19 + namlen + 1 + 7) & ~(size_t)7;
+                if (written + reclen > (size_t)count) break;
+                uint64_t d_ino = ent->d_ino;
+                int64_t d_off = ent->d_seekoff ? (int64_t)ent->d_seekoff : (int64_t)cur_off;
+                uint16_t d_reclen = (uint16_t)reclen;
+                uint8_t d_type = ent->d_type;
+                memset(out + written, 0, reclen);
+                memcpy(out + written, &d_ino, 8);
+                memcpy(out + written + 8, &d_off, 8);
+                memcpy(out + written + 16, &d_reclen, 2);
+                out[written + 18] = d_type;
+                memcpy(out + written + 19, ent->d_name, namlen);
+                out[written + 19 + namlen] = '\0';
+                written += reclen;
+            }
+            off += ent->d_reclen;
+        }
+        if (written > 0) break;
+    }
+    if (tmp != stack_buf) free(tmp);
+    return (long)written;
+#else
+    (void)fd;
+    return -38;
+#endif
+}
+static int aot_linux_to_darwin_sig(int sig) {
+    if (sig == 0) return 0;
+    switch (sig) {
+        case 1: return SIGHUP; case 2: return SIGINT; case 3: return SIGQUIT;
+        case 4: return SIGILL; case 5: return SIGTRAP; case 6: return SIGABRT;
+        case 7: return SIGBUS; case 8: return SIGFPE; case 9: return SIGKILL;
+        case 10: return SIGUSR1; case 11: return SIGSEGV; case 12: return SIGUSR2;
+        case 13: return SIGPIPE; case 14: return SIGALRM; case 15: return SIGTERM;
+        case 17: return SIGCHLD; case 18: return SIGCONT; case 19: return SIGSTOP;
+        case 20: return SIGTSTP; case 21: return SIGTTIN; case 22: return SIGTTOU;
+        case 23: return SIGURG; case 24: return SIGXCPU; case 25: return SIGXFSZ;
+        case 26: return SIGVTALRM; case 27: return SIGPROF; case 28: return SIGWINCH;
+        case 29: return SIGIO; case 31: return SIGSYS;
+        default: return -1;
+    }
+}
+static long aot_kill(long pid, long sig) {
+    int native = aot_linux_to_darwin_sig((int)sig);
+    if (native < 0) return -22;
+    return aot_result(kill((pid_t)pid, native));
+}
+static long aot_tgkill(long tgid, long tid, long sig) {
+    if ((int)tgid <= 0 || (int)tid <= 0) return -22;
+    int native = aot_linux_to_darwin_sig((int)sig);
+    if (native < 0) return -22;
+    if ((int)tgid != getpid()) return -3;
+    if ((uint32_t)tid != aot_current_tid()) return -3;
+    if (native == 0) return 0;
+    int rc = pthread_kill(pthread_self(), native);
+    return rc ? -aot_linux_errno(rc) : 0;
+}
+static long aot_tkill(long tid, long sig) {
+    return aot_tgkill(getpid(), tid, sig);
+}
+static void aot_linux_to_darwin_sigset(uint64_t mask, sigset_t *out) {
+    sigemptyset(out);
+    for (int sig = 1; sig <= 31; sig++) {
+        if (mask & (UINT64_C(1) << (sig - 1))) {
+            int native = aot_linux_to_darwin_sig(sig);
+            if (native > 0) sigaddset(out, native);
+        }
+    }
+}
+static uint64_t aot_darwin_to_linux_sigset(const sigset_t *in) {
+    uint64_t mask = 0;
+    for (int sig = 1; sig <= 31; sig++) {
+        int native = aot_linux_to_darwin_sig(sig);
+        if (native > 0 && sigismember(in, native) == 1)
+            mask |= UINT64_C(1) << (sig - 1);
+    }
+    return mask;
+}
+static long aot_rt_sigprocmask(long how, long set_ptr, long oldset_ptr, long sigsetsize) {
+    if (sigsetsize != 8) return -22;
+    int native_how = SIG_BLOCK;
+    if (set_ptr) {
+        if (how == 0) native_how = SIG_BLOCK;
+        else if (how == 1) native_how = SIG_UNBLOCK;
+        else if (how == 2) native_how = SIG_SETMASK;
+        else return -22;
+    }
+    sigset_t in_set, old_set;
+    if (set_ptr) aot_linux_to_darwin_sigset(*(const uint64_t *)set_ptr, &in_set);
+    int rc = pthread_sigmask(native_how, set_ptr ? &in_set : NULL, oldset_ptr ? &old_set : NULL);
+    if (rc) return -aot_linux_errno(rc);
+    if (oldset_ptr) *(uint64_t *)oldset_ptr = aot_darwin_to_linux_sigset(&old_set);
+    return 0;
+}
+static short aot_linux_to_darwin_poll(short ev) {
+    short out = 0;
+    if (ev & 0x001) out |= POLLIN;
+    if (ev & 0x002) out |= POLLPRI;
+    if (ev & 0x004) out |= POLLOUT;
+    if (ev & 0x040) out |= POLLRDNORM;
+    if (ev & 0x080) out |= POLLRDBAND;
+    if (ev & 0x100) out |= POLLWRNORM;
+    if (ev & 0x200) out |= POLLWRBAND;
+    return out;
+}
+static short aot_darwin_to_linux_poll(short rev) {
+    short out = 0;
+    if (rev & POLLIN) out |= 0x001;
+    if (rev & POLLPRI) out |= 0x002;
+    if (rev & POLLOUT) out |= 0x004;
+    if (rev & POLLERR) out |= 0x008;
+    if (rev & POLLHUP) out |= 0x010;
+    if (rev & POLLNVAL) out |= 0x020;
+    if (rev & POLLRDNORM) out |= 0x040;
+    if (rev & POLLRDBAND) out |= 0x080;
+#if defined(POLLWRNORM) && POLLWRNORM != POLLOUT
+    if (rev & POLLWRNORM) out |= 0x100;
+#endif
+    if (rev & POLLWRBAND) out |= 0x200;
+    return out;
+}
+struct linux_pollfd { int32_t fd; int16_t events; int16_t revents; };
+static long aot_poll(long fds_ptr, long nfds, long timeout_ms) {
+    if ((uint64_t)nfds > 65536) return -22;
+    if (nfds > 0 && !fds_ptr) return -14;
+    struct pollfd stack_fds[64];
+    struct pollfd *native = nfds <= 64 ? stack_fds : malloc((size_t)nfds * sizeof(*native));
+    if (nfds > 64 && !native) return -12;
+    struct linux_pollfd *guest = (void *)fds_ptr;
+    for (long i = 0; i < nfds; i++) {
+        native[i].fd = guest[i].fd;
+        native[i].events = aot_linux_to_darwin_poll(guest[i].events);
+        native[i].revents = 0;
+    }
+    int rc = poll(nfds ? native : NULL, (nfds_t)nfds, (int)timeout_ms);
+    int err = errno;
+    if (rc >= 0) {
+        for (long i = 0; i < nfds; i++)
+            guest[i].revents = aot_darwin_to_linux_poll(native[i].revents);
+    }
+    if (nfds > 64) free(native);
+    return rc == -1 ? -aot_linux_errno(err) : rc;
+}
+static long aot_ppoll(long fds_ptr, long nfds, long timeout_ptr, long sigmask_ptr, long sigsetsize) {
+    if (sigmask_ptr && sigsetsize != 8) return -22;
+    int timeout_ms = -1;
+    if (timeout_ptr) {
+        const struct linux_timespec *ts = (const void *)timeout_ptr;
+        if (ts->seconds < 0 || ts->nanoseconds < 0 || ts->nanoseconds >= 1000000000L) return -22;
+        if (ts->seconds > INT_MAX / 1000 - 1) timeout_ms = INT_MAX;
+        else {
+            int64_t ms = ts->seconds * 1000 + (ts->nanoseconds + 999999) / 1000000;
+            timeout_ms = ms > INT_MAX ? INT_MAX : (int)ms;
+        }
+    }
+    sigset_t saved;
+    if (sigmask_ptr) {
+        sigset_t mask;
+        aot_linux_to_darwin_sigset(*(const uint64_t *)sigmask_ptr, &mask);
+        int rc = pthread_sigmask(SIG_SETMASK, &mask, &saved);
+        if (rc) return -aot_linux_errno(rc);
+    }
+    long result = aot_poll(fds_ptr, nfds, timeout_ms);
+    if (sigmask_ptr) pthread_sigmask(SIG_SETMASK, &saved, NULL);
+    return result;
+}
+struct linux_ktermios {
+    uint32_t c_iflag, c_oflag, c_cflag, c_lflag;
+    uint8_t c_line;
+    uint8_t c_cc[19];
+};
+_Static_assert(sizeof(struct linux_ktermios) == 36, "struct linux_ktermios must be 36 bytes");
+static long aot_ioctl(long fd, long request, long arg) {
+    switch ((uint32_t)request) {
+        case 0x5401: { /* TCGETS */
+            if (!arg) return -14;
+            struct termios t;
+            if (tcgetattr((int)fd, &t) == -1) return -aot_linux_errno(errno);
+            struct linux_ktermios *dst = (void *)arg;
+            memset(dst, 0, sizeof(*dst));
+            dst->c_iflag = (uint32_t)t.c_iflag;
+            dst->c_oflag = (uint32_t)t.c_oflag;
+            dst->c_cflag = (uint32_t)t.c_cflag;
+            dst->c_lflag = (uint32_t)t.c_lflag;
+            return 0;
+        }
+        case 0x5413: /* TIOCGWINSZ */
+            if (!arg) return -14;
+            return aot_result(ioctl((int)fd, TIOCGWINSZ, (void *)arg));
+        case 0x541b: /* FIONREAD */
+            if (!arg) return -14;
+            return aot_result(ioctl((int)fd, FIONREAD, (void *)arg));
+        case 0x5421: /* FIONBIO */
+            if (!arg) return -14;
+            return aot_result(ioctl((int)fd, FIONBIO, (void *)arg));
+        case 0x5450: /* FIONCLEX */
+            return aot_result(fcntl((int)fd, F_SETFD, 0));
+        case 0x5451: /* FIOCLEX */
+            return aot_result(fcntl((int)fd, F_SETFD, FD_CLOEXEC));
+        default:
+            if (((uint32_t)request & 0xff00U) == 0x5400U && !isatty((int)fd)) return -25;
+            return -38;
+    }
+}
+static long aot_madvise(long addr, long len, long advice) {
+    int native;
+    switch (advice) {
+        case 0: native = MADV_NORMAL; break;
+        case 1: native = MADV_RANDOM; break;
+        case 2: native = MADV_SEQUENTIAL; break;
+        case 3: native = MADV_WILLNEED; break;
+        case 4: native = MADV_DONTNEED; break;
+#ifdef MADV_FREE
+        case 8: native = MADV_FREE; break;
+#endif
+        default: return -22;
+    }
+    return aot_result(madvise((void *)addr, (size_t)len, native));
+}
+struct linux_rusage {
+    int64_t ru_utime_s, ru_utime_us;
+    int64_t ru_stime_s, ru_stime_us;
+    int64_t ru_maxrss, ru_ixrss, ru_idrss, ru_isrss;
+    int64_t ru_minflt, ru_majflt, ru_nswap, ru_inblock;
+    int64_t ru_oublock, ru_msgsnd, ru_msgrcv, ru_nsignals;
+    int64_t ru_nvcsw, ru_nivcsw;
+};
+_Static_assert(sizeof(struct linux_rusage) == 144, "struct linux_rusage must be 144 bytes");
+static long aot_getrusage(long who, long out) {
+    if (!out) return -14;
+    int native_who;
+    if (who == 0) native_who = RUSAGE_SELF;
+    else if (who == -1) native_who = RUSAGE_CHILDREN;
+    else return -22;
+    struct rusage ru;
+    if (getrusage(native_who, &ru) == -1) return -aot_linux_errno(errno);
+    struct linux_rusage *dst = (void *)out;
+    memset(dst, 0, sizeof(*dst));
+    dst->ru_utime_s = ru.ru_utime.tv_sec;
+    dst->ru_utime_us = ru.ru_utime.tv_usec;
+    dst->ru_stime_s = ru.ru_stime.tv_sec;
+    dst->ru_stime_us = ru.ru_stime.tv_usec;
+#ifdef __APPLE__
+    dst->ru_maxrss = ru.ru_maxrss / 1024;
+#else
+    dst->ru_maxrss = ru.ru_maxrss;
+#endif
+    dst->ru_ixrss = ru.ru_ixrss;
+    dst->ru_idrss = ru.ru_idrss;
+    dst->ru_isrss = ru.ru_isrss;
+    dst->ru_minflt = ru.ru_minflt;
+    dst->ru_majflt = ru.ru_majflt;
+    dst->ru_nswap = ru.ru_nswap;
+    dst->ru_inblock = ru.ru_inblock;
+    dst->ru_oublock = ru.ru_oublock;
+    dst->ru_msgsnd = ru.ru_msgsnd;
+    dst->ru_msgrcv = ru.ru_msgrcv;
+    dst->ru_nsignals = ru.ru_nsignals;
+    dst->ru_nvcsw = ru.ru_nvcsw;
+    dst->ru_nivcsw = ru.ru_nivcsw;
+    return 0;
+}
+struct linux_sysinfo {
+    int64_t uptime;
+    uint64_t loads[3];
+    uint64_t totalram;
+    uint64_t freeram;
+    uint64_t sharedram;
+    uint64_t bufferram;
+    uint64_t totalswap;
+    uint64_t freeswap;
+    uint16_t procs;
+    uint16_t pad;
+    uint32_t pad2;
+    uint64_t totalhigh;
+    uint64_t freehigh;
+    uint32_t mem_unit;
+    char pad3[4];
+};
+_Static_assert(sizeof(struct linux_sysinfo) == 112, "struct linux_sysinfo must be 112 bytes");
+static long aot_sysinfo(long out) {
+    if (!out) return -14;
+    struct linux_sysinfo *dst = (void *)out;
+    memset(dst, 0, sizeof(*dst));
+    dst->mem_unit = 1;
+    dst->procs = 1;
+    double avg[3];
+    if (getloadavg(avg, 3) == 3) {
+        for (int i = 0; i < 3; i++)
+            dst->loads[i] = avg[i] > 0 ? (uint64_t)(avg[i] * 65536.0) : 0;
+    }
+#ifdef __APPLE__
+    uint64_t memsize = 0;
+    size_t sz = sizeof(memsize);
+    int mib_mem[2] = {CTL_HW, HW_MEMSIZE};
+    if (sysctl(mib_mem, 2, &memsize, &sz, NULL, 0) == 0) {
+        dst->totalram = memsize;
+        dst->freeram = memsize / 2;
+    }
+    struct timeval boottime;
+    sz = sizeof(boottime);
+    int mib_boot[2] = {CTL_KERN, KERN_BOOTTIME};
+    if (sysctl(mib_boot, 2, &boottime, &sz, NULL, 0) == 0) {
+        time_t now = time(NULL);
+        dst->uptime = now > boottime.tv_sec ? (int64_t)(now - boottime.tv_sec) : 0;
+    }
+#endif
+    return 0;
+}
+static long aot_sched_getaffinity(long pid, long cpusetsize, long mask_ptr) {
+    if (pid && pid != getpid() && (uint32_t)pid != aot_current_tid()) return -3;
+    if (!mask_ptr) return -14;
+    if (cpusetsize < (long)sizeof(unsigned long) || (cpusetsize % (long)sizeof(unsigned long)) != 0) return -22;
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpu < 1) ncpu = 1;
+    memset((void *)mask_ptr, 0, (size_t)cpusetsize);
+    unsigned char *bytes = (unsigned char *)mask_ptr;
+    long limit = cpusetsize * 8;
+    if (ncpu > limit) ncpu = limit;
+    for (long i = 0; i < ncpu; i++) bytes[i / 8] |= (unsigned char)(1U << (i % 8));
+    long used = ((ncpu + 63) / 64) * 8;
+    return used > (long)sizeof(unsigned long) ? used : (long)sizeof(unsigned long);
+}
+static long aot_getpriority(long which, long who) {
+    errno = 0;
+    int p = getpriority((int)which, (id_t)who);
+    if (p == -1 && errno != 0) return -aot_linux_errno(errno);
+    return 20 - p;
+}
+static long aot_prctl(long option, long arg2, long arg3, long arg4, long arg5) {
+    (void)arg3; (void)arg4; (void)arg5;
+    switch (option) {
+        case 3: return 1; /* PR_GET_DUMPABLE */
+        case 4: return (arg2 == 0 || arg2 == 1) ? 0 : -22; /* PR_SET_DUMPABLE */
+        case 15: { /* PR_SET_NAME */
+            if (!arg2) return -14;
+            char name[16];
+            aot_copy_cstr(name, sizeof(name), (const char *)arg2);
+#ifdef __APPLE__
+            return pthread_setname_np(name) ? -22 : 0;
+#else
+            return 0;
+#endif
+        }
+        case 16: { /* PR_GET_NAME */
+            if (!arg2) return -14;
+            char buf[64] = {0};
+#ifdef __APPLE__
+            if (pthread_getname_np(pthread_self(), buf, sizeof(buf))) return -22;
+#endif
+            aot_copy_cstr((char *)arg2, 16, buf);
+            return 0;
+        }
+        default: return -22;
+    }
 }
 long aot_unresolved_syscall(void) { return -38; }
 
