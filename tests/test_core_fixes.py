@@ -137,6 +137,11 @@ class CoreFixesTests(unittest.TestCase):
         with patch('aot.emit.executable_sections', return_value=[(0, code_bti)]):
             sites, _ = scan(None)
         self.assertEqual([s['number'] for s in sites if s['kind'] == 'syscall'], [None])
+        # mov x8, #172; swp x0, x8, [x8]; svc #0 -> overlapping base+dest atomic invalidates x8
+        code_swp_x8 = struct.pack('<III', 0xd2801588, 0xf8208108, 0xd4000001)
+        with patch('aot.emit.executable_sections', return_value=[(0, code_swp_x8)]):
+            sites, _ = scan(None)
+        self.assertEqual([s['number'] for s in sites if s['kind'] == 'syscall'], [None])
 
     def test_make_trie_and_exports_handle_deep_branching_and_multibyte_utf8(self):
         # 1200 branching levels exceed Python's default recursion limit (1000).

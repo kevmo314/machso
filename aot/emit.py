@@ -74,7 +74,8 @@ def scan(elf):
             write_names = [ins.reg_name(r) for r in writes]
             if any(name in ('x8', 'w8') for name in write_names):
                 number = ins.operands[1].imm if mnemonic == 'mov' and ins.operands[1].type == ARM64_OP_IMM else None
-            elif x8_register.search(operands) and not any(name in ('x8', 'w8') for name in read_names):
+            elif x8_register.search(operands) and (
+                    not write_names or not any(name in ('x8', 'w8') for name in read_names)):
                 number = None
             has_x18 = any(name in ('x18', 'w18') for name in read_names + write_names)
             if has_x18:
