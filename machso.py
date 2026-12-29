@@ -418,13 +418,13 @@ class DependencyGraph:
         return reports
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__)
+def main(argv=None, prog=None):
+    ap = argparse.ArgumentParser(prog=prog, description=__doc__)
     ap.add_argument('input', type=Path)
     ap.add_argument('output', type=Path)
     ap.add_argument('--recursive', action='store_true', help='convert the DT_NEEDED dependency closure')
     ap.add_argument('-L', '--library-path', action='append', default=[], type=Path)
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
     try:
         if args.recursive:
             report = DependencyGraph(args.input, args.output, args.library_path).convert()
@@ -432,7 +432,7 @@ def main():
             report = convert(args.input, args.output)
         print(json.dumps(report, indent=2))
     except (ValueError, OSError, struct.error, IndexError, StopIteration) as exc:
-        ap.exit(1, f'machso: {exc}\n')
+        ap.exit(1, f'{ap.prog}: {exc}\n')
 
 
 if __name__ == '__main__':
