@@ -70,7 +70,7 @@ class ELF:
             gh = self.tag(0x6ffffef5)
             nb, start, bloom, _ = struct.unpack('<IIII', self.read(gh, 16))
             buckets = struct.unpack('<' + 'I'*nb, self.read(gh+16+bloom*8, nb*4))
-            count = max(buckets)
+            count = max(buckets, default=0)
             if count >= start:
                 chain = gh+16+bloom*8+nb*4
                 while not struct.unpack('<I', self.read(chain+(count-start)*4, 4))[0] & 1:
@@ -83,18 +83,51 @@ class ELF:
             name, info, other, shndx, value, size = struct.unpack('<IBBHQQ', self.read(self.tag(6)+24*i, 24))
             self.symbols.append(dict(name=self.string(name), info=info, other=other, shndx=shndx, value=value, size=size))
         self.relocs = []
-        if self.tag(17) or self.tag(36):
-            raise ValueError('REL/RELR relocations are unsupported')
+        if self.tag(17):
+            raise ValueError('REL relocations are unsupported')
         for addr, size in [(self.tag(7), self.tag(8)), (self.tag(23), self.tag(2))]:
             if size and ((addr == self.tag(23) and self.tag(20) != 7) or size % 24):
                 raise ValueError('requires RELA relocations')
             for off in range(0, size, 24):
                 target, info, addend = struct.unpack('<QQq', self.read(addr+off, 24))
                 self.relocs.append((target, info & 0xffffffff, info >> 32, addend))
+        if self.tag(36):
+            relr_size = self.tag(35)
+            relr_ent = self.tag(37) or 8
+            if relr_ent != 8 or relr_size % 8:
+                raise ValueError('requires 8-byte RELR entries')
+            rel_kind = 1027 if self.machine == 183 else 8
+            where = None
+            for (entry,) in struct.iter_unpack('<Q', self.read(self.tag(36), relr_size)):
+                if not (entry & 1):
+                    where = entry
+                    addend = struct.unpack('<q', self.read(where, 8))[0]
+                    self.relocs.append((where, rel_kind, 0, addend))
+                    where += 8
+                else:
+                    if where is None:
+                        raise ValueError('invalid RELR bitmap before base address')
+                    bits = entry >> 1
+                    for bit in range(63):
+                        if (bits >> bit) & 1:
+                            target = where + bit * 8
+                            addend = struct.unpack('<q', self.read(target, 8))[0]
+                            self.relocs.append((target, rel_kind, 0, addend))
+                    where += 63 * 8
         self.soname = self.string(self.tag(14)) if self.tag(14) else None
         self.runpath = self.string(self.tag(29)) if self.tag(29) else None
         self.rpath = self.string(self.tag(15)) if self.tag(15) else None
         self.parse_versions()
+
+    def close(self):
+        if isinstance(self.data, mmap.mmap) and not self.data.closed:
+            self.data.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
 
     def parse_versions(self):
         version_names = {}

@@ -26,12 +26,21 @@ def read_uleb(data, offset):
 
 
 def exports(data):
-    command = next(o for cmd, o, _ in load_commands(data) if cmd == 0x80000033)
-    start, size = struct.unpack_from('<II', data, command+8)
+    commands = list(load_commands(data))
+    command = next((o for cmd, o, _ in commands if cmd == 0x80000033), None)
+    if command is not None:
+        start, size = struct.unpack_from('<II', data, command+8)
+    else:
+        command = next(o for cmd, o, _ in commands if cmd in (0x22, 0x80000022))
+        start, size = struct.unpack_from('<II', data, command+40)
     trie = data[start:start+size]
     result = {}
+    if not trie:
+        return command, start, size, result
 
-    def visit(offset, prefix):
+    stack = [(0, '')]
+    while stack:
+        offset, prefix = stack.pop()
         length, pos = read_uleb(trie, offset)
         terminal = trie[pos:pos+length]
         if terminal:
@@ -39,13 +48,14 @@ def exports(data):
         pos += length
         count = trie[pos]
         pos += 1
+        children = []
         for _ in range(count):
             end = trie.index(0, pos)
             edge = trie[pos:end].decode()
             child, pos = read_uleb(trie, end+1)
-            visit(child, prefix+edge)
+            children.append((child, prefix+edge))
+        stack.extend(reversed(children))
 
-    visit(0, '')
     return command, start, size, result
 
 
@@ -60,26 +70,24 @@ def make_trie(entries):
                 nodes.append({'children': {}, 'terminal': b''})
             index = children[character]
         nodes[index]['terminal'] = terminal
-    # Compress paths to fit into the linker's existing export allocation.
-    def compressed(index):
-        node = nodes[index]
-        children = []
-        for character, child in node['children'].items():
-            edge = bytes([character])
+    # Compress paths iteratively to avoid RecursionError on long C++ symbols.
+    flat = []
+    root = {'terminal': nodes[0]['terminal'], 'children': []}
+    stack = [(0, root)]
+    while stack:
+        index, target = stack.pop()
+        target['index'] = len(flat)
+        flat.append(target)
+        pending = []
+        for character, child in nodes[index]['children'].items():
+            edge = bytearray([character])
             while not nodes[child]['terminal'] and len(nodes[child]['children']) == 1:
                 character, child = next(iter(nodes[child]['children'].items()))
-                edge += bytes([character])
-            children.append((edge, compressed(child)))
-        return {'terminal': node['terminal'], 'children': children}
-
-    root = compressed(0)
-    flat = []
-    def flatten(node):
-        node['index'] = len(flat)
-        flat.append(node)
-        for _, child in node['children']:
-            flatten(child)
-    flatten(root)
+                edge.append(character)
+            child_node = {'terminal': nodes[child]['terminal'], 'children': []}
+            target['children'].append((bytes(edge), child_node))
+            pending.append((child, child_node))
+        stack.extend(reversed(pending))
     offsets = [0]*len(flat)
     while True:
         blobs, new, position = [], [], 0
@@ -143,15 +151,16 @@ def finish(path, expected_layout):
             final_size = start+len(trie)
             old_size = struct.unpack_from('<I', data, 20)[0]
             header = bytearray(data[:32+old_size])
-            struct.pack_into('<II', header, command+8, start, len(trie))
+            export_field = 8 if struct.unpack_from('<I', header, command)[0] == 0x80000033 else 40
+            struct.pack_into('<II', header, command+export_field, start, len(trie))
             symcmd = next(o for kind, o, _ in commands if kind == 2)
             symoff, count, stroff, _ = struct.unpack_from('<IIII', data, symcmd+8)
             patches = []
             for i in range(count):
                 offset = symoff+i*16
                 string_index, kind = struct.unpack_from('<IB', data, offset)
-                # Imports may share a string suffix with exported names.
-                if kind & 0x0e and data[stroff+string_index:stroff+string_index+3] == b'_g_':
+                # Imports may share a string suffix with exported names; skip N_STAB debug entries.
+                if not (kind & 0xe0) and (kind & 0x0e) and data[stroff+string_index:stroff+string_index+3] == b'_g_':
                     patches.append((offset, struct.pack('<I', string_index+2)))
             for kind, offset, _ in commands:
                 if kind == 0x19 and data[offset+8:offset+24].rstrip(b'\0') == b'__LINKEDIT':

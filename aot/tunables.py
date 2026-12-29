@@ -15,15 +15,22 @@ def extract(elf):
     stride = None
     table = None
     pages = {}
+    immediates = {}
     offsets = {}
     for instruction in instructions:
         operands = instruction.operands
-        if instruction.mnemonic == 'ubfiz' and operands[2].type == ARM64_OP_IMM:
+        if instruction.mnemonic == 'ubfiz' and operands[2].type == ARM64_OP_IMM and operands[2].imm >= 6:
             stride = 1 << operands[2].imm
+        if instruction.mnemonic == 'mov' and len(operands) == 2 and operands[1].type == ARM64_OP_IMM:
+            immediates[instruction.reg_name(operands[0].reg)] = operands[1].imm
+        if instruction.mnemonic == 'umaddl' and len(operands) == 4:
+            reg = instruction.reg_name(operands[2].reg)
+            if reg in immediates:
+                stride = immediates[reg]
         if instruction.mnemonic == 'adrp':
             pages[operands[0].reg] = operands[1].imm
         if instruction.mnemonic == 'add' and len(operands) == 3 and operands[2].type == ARM64_OP_IMM:
-            if operands[1].reg in pages:
+            if operands[1].reg in pages and table is None:
                 table = pages[operands[1].reg]+operands[2].imm
         if instruction.mnemonic in ('ldr', 'ldrb') and operands[1].type == ARM64_OP_MEM:
             register = instruction.reg_name(operands[0].reg)
@@ -33,7 +40,11 @@ def extract(elf):
                 offsets.setdefault('type', operands[1].mem.disp)
             elif register.startswith('x'):
                 offsets.setdefault('value', operands[1].mem.disp)
-    if stride != 128 or table is None or offsets != {'type': 48, 'value': 88, 'initialized': 104}:
+    supported_layouts = (
+        (128, {'type': 48, 'value': 88, 'initialized': 104}),  # glibc 2.39
+        (120, {'type': 40, 'value': 80, 'initialized': 96}),   # glibc 2.40+
+    )
+    if table is None or (stride, offsets) not in supported_layouts:
         raise ValueError('unsupported glibc tunable table layout')
     entries = []
     for index in range(256):

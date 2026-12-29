@@ -77,7 +77,8 @@ def scan(elf):
                 x18.append(record)
                 if not is_tls:
                     sites.append(record)
-        if mnemonic.startswith('b') or mnemonic in ('ret', 'cbz', 'cbnz', 'tbz', 'tbnz'):
+        if (mnemonic == 'b' or mnemonic.startswith(('b.', 'bl', 'br')) or
+                mnemonic in ('ret', 'retaa', 'retab', 'eret', 'cbz', 'cbnz', 'tbz', 'tbnz')):
             number = None
     return sites, x18
 
@@ -147,17 +148,30 @@ def lower_x18(site):
         lines += [prefix+f'Laot_take_{address:x}', *restore_frame(), f'b Lelf_{address+4:x}',
                   f'Laot_take_{address:x}:', *restore_frame(), f'b Lelf_{destination:x}']
         return lines, {destination}
+    if 'sp' in site['writes']:
+        raise ValueError(f'unsupported x18 instruction modifying sp at {address:#x}: {instruction}')
     targets = set()
-    if mnemonic in ('adr', 'adrp'):
+    if mnemonic == 'adr':
         destination = int(rewritten.rsplit('#', 1)[1], 16)
-        rewritten = rewritten.rsplit('#', 1)[0]+f'Lelf_{destination:x}'+('@PAGE' if mnemonic=='adrp' else '')
+        dest_reg = rewritten.split()[1].rstrip(',')
+        lines += [f'adrp {dest_reg}, Lelf_{destination:x}@PAGE',
+                  f'add {dest_reg}, {dest_reg}, Lelf_{destination:x}@PAGEOFF']
         targets.add(destination)
-    lines.append(rewritten)
+    elif mnemonic == 'adrp':
+        destination = int(rewritten.rsplit('#', 1)[1], 16)
+        rewritten = rewritten.rsplit('#', 1)[0]+f'Lelf_{destination:x}@PAGE'
+        targets.add(destination)
+        lines.append(rewritten)
+    else:
+        lines.append(rewritten)
     for name in site['writes']:
         normalized = {'fp': 'x29', 'lr': 'x30'}.get(name, name)
         if normalized.startswith(('x', 'w')) and normalized[1:].isdigit():
             index = int(normalized[1:])
             if index != 18: lines.append(f'str x{index}, [sp, #{index*8}]')
+        elif normalized[0:1] in ('q', 'v', 'd', 's', 'h', 'b') and normalized[1:].isdigit():
+            index = int(normalized[1:])
+            lines.append(f'str q{index}, [sp, #{256+index*16}]')
     if any(name in ('w18', 'x18') for name in site['writes']):
         lines.append(f'str x{value_reg}, [x{pointer_reg}]')
     lines += [f'mrs x{pointer_reg}, nzcv', f'str x{pointer_reg}, [sp, #248]',
@@ -245,7 +259,8 @@ def emit(source, directory, plan=None):
         elif kind == 1028:
             replacement = f'.quad {plan.tls_modules.get(index, plan.module_id) if plan else 1}'
         elif kind == 1029:
-            replacement = f'.quad {symbol["value"]+addend}'
+            dtprel = plan.tls_dtprel.get(index, symbol['value']) if plan else symbol['value']
+            replacement = f'.quad {dtprel+addend}'
         elif kind == 1030:
             offset = plan.tls_symbols.get(index, tls_offset+symbol['value']) if plan else tls_offset+symbol['value']
             replacement = f'.quad {offset+addend}'
@@ -381,8 +396,9 @@ def emit(source, directory, plan=None):
         output += [*restore_frame(), f'b Lelf_{address+4:x}']
     if plan is None or plan.first_tls:
         alignment = plan.tls_alignment if plan else 16
+        padding = plan.tls_padding if (plan and tls) else 0
         output += ['.section __DATA,__thread_data,thread_local_regular', f'.p2align {alignment.bit_length()-1}',
-                   '.globl _aot_tls_image', '.private_extern _aot_tls_image', '_aot_tls_image:', f'.space {PRE_TCB+16}']
+                   '.globl _aot_tls_image', '.private_extern _aot_tls_image', '_aot_tls_image:', f'.space {PRE_TCB+16+padding}']
     elif tls:
         output += ['.section __DATA,__thread_data,thread_local_regular', f'.space {plan.tls_padding}']
     tls_labels = {s['value']: [] for s in exports.values() if s['info'] & 15 == 6}

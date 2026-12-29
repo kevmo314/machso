@@ -18,9 +18,7 @@ extern struct tlv aot_tls_descriptor;
 extern void g___ctype_init(void);
 extern unsigned char g___libc_single_threaded;
 extern unsigned char g___environ[];
-extern void aot_original_init_0(int, char **, char **);
-extern void aot_original_init_1(int, char **, char **);
-extern void aot_original_init_2(int, char **, char **);
+/* AOT_CORE_INIT_DECLS */
 static _Thread_local int aot_thread_initialized;
 
 uintptr_t aot_import___stack_chk_guard = 0x51a7603952b34800;
@@ -80,9 +78,8 @@ __attribute__((constructor)) static void aot_initialize(void) {
     aot_thread_pointer();
     int argc = *_NSGetArgc();
     char **argv = *_NSGetArgv(), **env = *_NSGetEnviron();
-    aot_original_init_0(argc, argv, env);
-    aot_original_init_1(argc, argv, env);
-    aot_original_init_2(argc, argv, env);
+/* AOT_CORE_INIT_CALLS */
+/* BUNDLE_INIT */
 }
 
 static int aot_linux_errno(int error) {
@@ -109,16 +106,19 @@ static int aot_linux_errno(int error) {
 }
 static long aot_result(long result) { return result == -1 ? -aot_linux_errno(errno) : result; }
 static int aot_open_flags(int flags) {
-    const int supported = 3|0100|0200|01000|02000|04000|0100000|0200000|0400000|02000000;
+    /* Linux AArch64 fcntl bit values (asm-generic/fcntl.h + arch/arm64). */
+    const int supported = 3|0100|0200|0400|01000|02000|04000|040000|0100000|0400000|02000000;
     if ((flags & ~supported) || (flags & 3) == 3) return -1;
     int native = flags & 3;
     if (flags & 0100) native |= O_CREAT;
     if (flags & 0200) native |= O_EXCL;
+    if (flags & 0400) native |= O_NOCTTY;
     if (flags & 01000) native |= O_TRUNC;
     if (flags & 02000) native |= O_APPEND;
     if (flags & 04000) native |= O_NONBLOCK;
-    if (flags & 0200000) native |= O_DIRECTORY;
-    if (flags & 0400000) native |= O_NOFOLLOW;
+    if (flags & 040000) native |= O_DIRECTORY;
+    if (flags & 0100000) native |= O_NOFOLLOW;
+    /* 0400000 is Linux arm64 O_LARGEFILE, a no-op on 64-bit platforms. */
     if (flags & 02000000) native |= O_CLOEXEC;
     return native;
 }
@@ -128,7 +128,7 @@ static long aot_openat(long dir, long path, long flags, long mode) {
     return aot_result(openat(dir == -100 ? AT_FDCWD : (int)dir, (const char *)path, native, (unsigned)mode));
 }
 static long aot_mmap(long address, long size, long protection, long flags, long fd, long offset) {
-    const long supported = 3|0x10|0x20|0x1000|0x4000|0x8000|0x10000|0x20000;
+    const long supported = 3|0x10|0x20|0x800|0x1000|0x4000|0x8000|0x10000|0x20000;
     if ((flags & ~supported) || (protection & ~7L) || ((flags & 3) != 1 && (flags & 3) != 2)) return -22;
     int native = (flags & 1) ? MAP_SHARED : MAP_PRIVATE;
     if (flags & 0x10) native |= MAP_FIXED;

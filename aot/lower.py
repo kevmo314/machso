@@ -39,9 +39,14 @@ ARITIES = {23:1,49:1,50:1,56:4,57:1,62:3,63:3,64:3,65:3,66:3,67:4,68:4,
            176:0,177:0,178:0,214:1,215:2,222:6,226:3,261:4,278:3}
 
 
-def emit_native(directory, manifest, tunables=None):
+def emit_native(directory, manifest, tunables=None, core_initializers=None):
     template = Path(__file__).with_name('native.c').read_text()
     template = template.replace('/* AOT_FUTEX_CODE */', Path(__file__).with_name('native_futex.c').read_text())
+    init_count = len(manifest.get('initializers', ())) if core_initializers is None else core_initializers
+    init_decls = '\n'.join(f'extern void aot_original_init_{i}(int, char **, char **);' for i in range(init_count))
+    init_calls = '\n'.join(f'    aot_original_init_{i}(argc, argv, env);' for i in range(init_count))
+    template = template.replace('/* AOT_CORE_INIT_DECLS */', init_decls)
+    template = template.replace('/* AOT_CORE_INIT_CALLS */', init_calls)
     if tunables is None:
         tunable_code = 'void aot_import___tunable_get_val(int id,void *value,void *callback) {(void)id;(void)value;(void)callback;__builtin_trap();}'
     else:

@@ -96,6 +96,10 @@ def emit_bridge(label, target, signature, pointer_resolver=None, caller_abi='lin
                   f'    movk w20, #{status >> 16}, lsl #16',
                   f'{returned}:', '    mov x0, x20', f'{done}:',
                   f'    ldr x19, [sp, #{saved+16}]', f'    ldr x20, [sp, #{saved+24}]']
+    if caller_abi == 'darwin' and signature['result'] in ('i8', 'u8', 'i16', 'u16'):
+        result_type = signature['result']
+        ext = ('sxt' if result_type.startswith('i') else 'uxt')+('b' if SIZES[result_type] == 1 else 'h')
+        lines.append(f'    {ext} w0, w0')
     lines += [f'    ldr x30, [sp, #{saved+8}]',
               f'    ldr x29, [sp, #{saved}]',
               f'    add sp, sp, #{frame}', '    ret']
