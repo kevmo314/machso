@@ -1,7 +1,28 @@
 """Generate module-scoped symbol lookup for late-loaded converted libraries."""
 from collections import deque
 import json
+import struct
 from aot.graph import exported
+
+
+def emit_images(nodes):
+    """Describe each ELF image, whose LOADs keep their relative addresses."""
+    lines, rows = [], []
+    for node in nodes:
+        elf = node.elf
+        phoff, = struct.unpack_from('<Q', elf.data, 32)
+        phentsize, phnum = struct.unpack_from('<HH', elf.data, 54)
+        headers = [struct.unpack_from('<IIQQQQQQ', elf.data, phoff+i*phentsize) for i in range(phnum)]
+        eh_frame = next((h[3] for h in headers if h[0] == 0x6474e550), 0)
+        first = elf.loads[0]
+        phdr = first[3]+phoff-first[2] if first[2] <= phoff < first[2]+first[5] else 0
+        start = f'aot_{node.identifier}_elf_{first[3]:x}'
+        lines.append(f'extern const unsigned char {start}[];')
+        rows.append('{'+','.join((json.dumps(node.name), start, *map(hex, (
+            first[3], max(p[3]+p[6] for p in elf.loads), phdr, phnum if phdr else 0, eh_frame))))+'}')
+    return '\n'.join([
+        *lines, 'static const struct aot_image {const char *name; const unsigned char *start; '
+        'uintptr_t first,end,phdr; uint16_t phnum; uintptr_t eh_frame;} aot_images[]={'+','.join(rows)+'};'])+'\n'
 
 
 def emit_modules(nodes, plans, native_providers=()):

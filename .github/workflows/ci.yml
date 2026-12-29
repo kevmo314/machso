@@ -41,6 +41,17 @@ jobs:
         run: |
           uv run python compile_bundle.py /usr/aarch64-linux-gnu/lib/libc.so.6 build/glibc-prepared \
             -L /usr/aarch64-linux-gnu/lib --experimental
+      - name: Prepare C++ runtime checks for macOS
+        run: |
+          aarch64-linux-gnu-g++ -shared -fPIC -O2 tests/native_runtime/runtime.cpp \
+            -Wl,-soname,runtime.so -o build/runtime.so
+          uv run python compile_bundle.py build/runtime.so build/runtime-prepared \
+            -L /usr/aarch64-linux-gnu/lib --experimental
+      - uses: actions/upload-artifact@v4
+        with:
+          name: runtime-prepared
+          path: build/runtime-prepared
+          retention-days: 1
       - uses: actions/upload-artifact@v4
         with:
           name: glibc-prepared
@@ -65,6 +76,15 @@ jobs:
         run: |
           uv run python link_bundle.py build/glibc-prepared build/glibc.dylib
           uv run python sign_bundle.py build/glibc.dylib
+      - uses: actions/download-artifact@v4
+        with:
+          name: runtime-prepared
+          path: build/runtime-prepared
+      - name: Run C++ runtime checks
+        run: |
+          uv run python link_bundle.py build/runtime-prepared build/runtime.dylib
+          uv run python sign_bundle.py build/runtime.dylib
+          uv run python tests/native_runtime/check.py build/runtime.dylib
       - name: Verify linked dylib exports and dependencies
         run: |
           uv run python - <<'PY'
