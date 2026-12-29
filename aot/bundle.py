@@ -93,8 +93,13 @@ def trampoline_layout(start, extent, sites, identifier):
     return image_base, thunks, max(image_base+extent, thunks[-1]['address']+thunks[-1]['size'])
 
 
-DYNAMIC_LINKER_APIS = {'dlopen', 'dlmopen', 'dlsym', 'dlvsym', 'dlclose', 'dlerror',
-                       '__cxa_thread_atexit_impl', '__call_tls_dtors'}
+# glibc implements these over its loader's state, which a native image lacks, or
+# over its own copy of the environment, which the host reallocates.
+NATIVE_LIBC_APIS = {'dlopen', 'dlmopen', 'dlsym', 'dlvsym', 'dlclose', 'dlerror', 'dladdr',
+                    '__cxa_thread_atexit_impl', '__call_tls_dtors',
+                    '_dl_find_object', 'dl_iterate_phdr',
+                    'backtrace', 'backtrace_symbols', 'backtrace_symbols_fd',
+                    'getenv', 'secure_getenv', 'setenv', 'unsetenv', 'putenv', 'clearenv'}
 
 
 class Bundle:
@@ -145,7 +150,7 @@ class Bundle:
             for index, symbol in enumerate(node.elf.symbols):
                 if exported(symbol):
                     plan.definitions[index] = node.symbol_name(index)
-                    if plan.core and symbol['name'] in DYNAMIC_LINKER_APIS:
+                    if plan.core and symbol['name'] in NATIVE_LIBC_APIS:
                         plan.overrides[symbol['value']] = '_aot_linux_'+symbol['name']
             self.plans[node.index] = plan
             base = align(end, 0x10000)+0x10000
@@ -310,7 +315,7 @@ class Bundle:
             # Late-bound modules can be included as roots even when they have
             # no DT_NEEDED edge. Their SONAMEs resolve to this same native image
             # and share one libc/TLS/dependency closure, with no hand-made map.
-            from aot.modules import emit_modules
+            from aot.modules import emit_images, emit_modules
             providers = [node for node in self.graph.nodes if node.native]
             native += '\n'+emit_modules(self.nodes, self.plans, providers)
             report['native_dynamic_exports'] = {
@@ -318,6 +323,8 @@ class Bundle:
                             if symbol['name'] not in node.native.get('signature_report', {}).get('unsupported', {})]
                 for node in providers}
             native += '\n'+Path(__file__).with_name('native_dl.c').read_text()
+            native += '\n'+emit_images(self.nodes)+Path(__file__).with_name('native_unwind.c').read_text()
+            native += '\n'+Path(__file__).with_name('native_environment.c').read_text()
             native += '\n'+Path(__file__).with_name('native_tls_dtors.c').read_text()
         elif self.machine == 62 and (numbers or any(c['syscall_sites'] for c in components.values())):
             report = emit_native(directory, report, tunables=None, core_initializers=0,
