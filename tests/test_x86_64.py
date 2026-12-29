@@ -536,6 +536,218 @@ int main(void) {{
             subprocess.run(['cc', '-Wall', '-Wextra', '-Werror', str(src), '-o', str(exe)], check=True)
             subprocess.run([str(exe)], check=True)
 
+    def test_x86_64_short_blocks_rsp_trailing_cf_and_direct_branch_redirection(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from aot.emit_x86_64 import lower_window_x86_64
+
+        # 1. rsp-using instruction (add rsp, 8 = 48 83 c4 08) + 4B fs load executes outside spill frame.
+        rsp_code = bytes.fromhex('64418b06' + '4883c408' + 'c3')  # mov eax, fs:[r14]; add rsp, 8; ret
+        with patch('aot.emit_x86_64.executable_sections', return_value=[(0x1000, rsp_code)]):
+            windows, _, _ = scan_x86_64(None)
+        self.assertEqual(len(windows), 1)
+        lines, _, _ = lower_window_x86_64(windows[0])
+        self.assertIn('.byte 72,131,196,8', lines)
+        self.assertLess(lines.index('popfq'), lines.index('.byte 72,131,196,8'))
+
+        # 2. Trailing 2B jmp absorbed with 3B fs load -> 5B window.
+        tail_jmp = bytes.fromhex('648b00' + 'eb00' + 'c3')  # mov eax, fs:[rax]; jmp 0x1005; ret
+        with patch('aot.emit_x86_64.executable_sections', return_value=[(0x1000, tail_jmp)]):
+            windows, _, _ = scan_x86_64(None)
+        self.assertEqual(len(windows), 1)
+        lines, _, _ = lower_window_x86_64(windows[0])
+        self.assertEqual(lines[-1], 'jmp Lelf_1005')
+
+        # 3. Direct branch redirection: 4B fs site followed by cmp eax, 4 targeted ONLY by direct jmp,
+        # including a 2B short jmp after a 6B je fallthrough!
+        # 0x1000: mov eax, fs:[r14] (4B: 64 41 8b 06)
+        # 0x1004: cmp eax, 4        (3B: 83 f8 04)   <- direct target of 0x100d & 0x1018
+        # 0x1007: je 0x101a         (6B: 0f 84 0d 00 00 00)
+        # 0x100d: jmp 0x1004        (2B: eb f5)      <- 2B short branch right after 6B je!
+        # 0x100f: nop; nop; nop; nop (4B)
+        # 0x1013: jmp 0x1004        (5B: e9 ec ff ff ff)
+        # 0x1018: nop; nop; ret     (3B: 90 90 c3)
+        redir_code = bytes.fromhex(
+            '64418b06'
+            '83f804'
+            '0f840d000000'
+            'ebf5'
+            '90909090'
+            'e9ecffffff'
+            '9090c3'
+        )
+        with patch('aot.emit_x86_64.executable_sections', return_value=[(0x1000, redir_code)]):
+            windows, _, _ = scan_x86_64(None)
+        redirs = {a for w in windows for a in w['interior_entries']}
+        self.assertIn(0x1004, redirs)
+        w0 = next(w for w in windows if w['address'] == 0x1000)
+        w0_lines, _, _ = lower_window_x86_64(w0, redirs)
+        self.assertIn('Lredir_1004:', w0_lines)
+        # Both branches targeting 0x1004 must emit jumps to Lredir_1004.
+        all_lines = []
+        for w in windows:
+            lns, _, _ = lower_window_x86_64(w, redirs)
+            all_lines.extend(lns)
+        self.assertEqual(sum(1 for ln in all_lines if ln == 'jmp Lredir_1004'), 2, all_lines)
+
+        # 4. If 0x1004 is a symbol (known_entries), redirection MUST NOT absorb it.
+        elf_fixed = SimpleNamespace(
+            symbols=[{'shndx': 1, 'value': 0x1004}], relocs=[], tag=lambda t: 0,
+        )
+        with patch('aot.emit_x86_64.executable_sections', return_value=[(0x1000, redir_code)]):
+            with self.assertRaisesRegex(ValueError, '5-byte patch window'):
+                scan_x86_64(elf_fixed)
+
+    def test_x86_64_ifunc_not_sar_high_byte_and_null_init_hook(self):
+        from types import SimpleNamespace
+        from aot.ifunc import Resolver
+        # endbr64; mov ecx, 0x1000; test ch, 0x10; je fail;
+        # mov esi, 0; not esi; and esi, 0x120; je fail;
+        # mov eax, -4; sar eax, 1; cmp eax, -2; jne fail;
+        # mov qword ptr [rip + 0x40], rax; lea rax, [rip + 0x20]; ret
+        code = bytes.fromhex(
+            'f30f1efa'                  # 0x1000: endbr64
+            'b900100000'                # 0x1004: mov ecx, 0x1000
+            'f6c510'                    # 0x1009: test ch, 0x10 (NZ -> je not taken)
+            '7424'                      # 0x100c: je 0x1032 (fail)
+            'be00000000'                # 0x100e: mov esi, 0
+            'f7d6'                      # 0x1013: not esi (0xffffffff)
+            '81e620010000'              # 0x1015: and esi, 0x120 (NZ)
+            '7415'                      # 0x101b: je 0x1032 (fail)
+            'b8fcffffff'                # 0x101d: mov eax, -4
+            'd1f8'                      # 0x1022: sar eax, 1 (-2)
+            '83f8fe'                    # 0x1024: cmp eax, -2 (Z)
+            '7509'                      # 0x1027: jne 0x1032 (fail)
+            '488d0507000000'            # 0x1029: lea rax, [rip + 7] -> 0x1037
+            'c3'                        # 0x1030: ret
+            '90'                        # 0x1031: nop
+            '31c0c3'                    # 0x1032: fail: xor eax, eax; ret
+            '9090'                      # 0x1035..0x1036
+            'c3'                        # 0x1037: target: ret
+        )
+        elf = SimpleNamespace(
+            machine=62, relocs=[], symbols=[],
+            loads=[(1, 5, 0, 0x1000, 0, len(code), len(code), 0x1000)],
+            read=lambda addr, size: code[addr - 0x1000:addr - 0x1000 + size],
+        )
+        self.assertEqual(Resolver(elf).resolve(0x1000), 0x1037)
+        # Null return (glibc init_cacheinfo style) allowed only when allow_null=True.
+        self.assertEqual(Resolver(elf).resolve(0x1032, allow_null=True), 0)
+        with self.assertRaisesRegex(ValueError, 'executable address'):
+            Resolver(elf).resolve(0x1032, allow_null=False)
+
+    @unittest.skipUnless(shutil.which('cc') and __import__('platform').machine() == 'x86_64'
+                         and __import__('sys').platform.startswith('linux'),
+                         'requires Linux x86-64 C compiler')
+    def test_x86_64_xsave_preserves_avx_ymm_registers_across_vzeroupper(self):
+        from aot.emit_x86_64 import save_frame_x86_64, restore_frame_x86_64, vec_helpers_x86_64
+        native_src = (ROOT / 'aot/native.c').read_text()
+        xsave_start = native_src.index('uint32_t aot_xsave_mask_lo;')
+        xsave_end = native_src.index('\n#else\nptrdiff_t aot_import___rseq_offset', xsave_start)
+        xsave_c = native_src[xsave_start:xsave_end]
+
+        asm = ['.intel_syntax noprefix', '.text', '.globl test_trampoline', 'test_trampoline:']
+        asm += save_frame_x86_64()
+        asm += ['call clobber_vectors']
+        asm += restore_frame_x86_64()
+        asm += ['ret', '.p2align 4']
+        asm += vec_helpers_x86_64()
+        # Linux ELF symbols do not have a leading underscore.
+        asm_text = '\n'.join(asm).replace('_aot_xsave_mask_lo', 'aot_xsave_mask_lo') + '\n'
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / 'tramp.S').write_text(asm_text)
+            (root / 'main.c').write_text(f'''
+#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+{xsave_c}
+extern void test_trampoline(void);
+void clobber_vectors(void) {{
+    /* Clobber all XMMs and, if AVX is enabled, execute vzeroupper to wipe upper YMM halves. */
+    __asm__ volatile("pxor %%xmm0, %%xmm0; pxor %%xmm7, %%xmm7" ::: "xmm0", "xmm7");
+    if (aot_xsave_mask_lo & 4u) {{
+        __asm__ volatile(".byte 0xc5, 0xf8, 0x77"); /* vzeroupper */
+    }}
+}}
+static void run_sse_check(void) {{
+    uint64_t in0[2] = {{0x1122334455667788ULL, 0x99aabbccddeeff00ULL}};
+    uint64_t out0[2] = {{0, 0}};
+    __asm__ volatile(
+        "movdqu (%1), %%xmm0\\n"
+        "call test_trampoline\\n"
+        "movdqu %%xmm0, (%0)\\n"
+        :: "r"(out0), "r"(in0) : "xmm0", "memory"
+    );
+    assert(memcmp(in0, out0, 16) == 0);
+}}
+static void run_avx_check(void) {{
+    uint64_t in0[4] = {{0x1111111111111111ULL, 0x2222222222222222ULL,
+                       0x3333333333333333ULL, 0x4444444444444444ULL}};
+    uint64_t in7[4] = {{0x5555555555555555ULL, 0x6666666666666666ULL,
+                       0x7777777777777777ULL, 0x8888888888888888ULL}};
+    uint64_t out0[4] = {{0}}, out7[4] = {{0}};
+    /* vmovdqu ymm0, [in0]; vmovdqu ymm7, [in7]; call test_trampoline; vmovdqu [out0], ymm0; vmovdqu [out7], ymm7 */
+    __asm__ volatile(
+        "vmovdqu (%2), %%ymm0\\n"
+        "vmovdqu (%3), %%ymm7\\n"
+        "call test_trampoline\\n"
+        "vmovdqu %%ymm0, (%0)\\n"
+        "vmovdqu %%ymm7, (%1)\\n"
+        :: "r"(out0), "r"(out7), "r"(in0), "r"(in7) : "xmm0", "xmm7", "memory"
+    );
+    assert(memcmp(in0, out0, 32) == 0);
+    assert(memcmp(in7, out7, 32) == 0);
+}}
+int main(void) {{
+    /* First test the SSE fallback path (aot_xsave_mask_lo == 0). */
+    aot_xsave_mask_lo = 0;
+    run_sse_check();
+    /* Now enable OSXSAVE detection and verify upper YMM halves survive vzeroupper. */
+    aot_init_xsave();
+    run_sse_check();
+    if (aot_xsave_mask_lo & 4u) {{
+        run_avx_check();
+    }}
+    return 0;
+}}
+''')
+            exe = root / 'xsave_test'
+            subprocess.run(['cc', '-mavx', '-no-pie', str(root / 'main.c'), str(root / 'tramp.S'), '-o', str(exe)], check=True)
+            subprocess.run([str(exe)], check=True)
+
+    @unittest.skipUnless(
+        __import__('sys').platform.startswith('linux')
+        and __import__('platform').machine() == 'x86_64'
+        and Path('/lib/x86_64-linux-gnu/libc.so.6').is_file()
+        and Path('/lib64/ld-linux-x86-64.so.2').is_file(),
+        'requires host x86-64 glibc and loader',
+    )
+    def test_x86_64_host_glibc_bootstrap_prepares_cleanly(self):
+        from aot.lower import extract_tid_offset
+        from aot.tunables import extract as extract_tunables
+        libc_path = Path('/lib/x86_64-linux-gnu/libc.so.6')
+        ld_path = Path('/lib64/ld-linux-x86-64.so.2')
+        libc_elf = ELF.from_file(libc_path, allow_tls=True, machines=(62,))
+        ld_elf = ELF.from_file(ld_path, allow_tls=True, machines=(62,))
+        tid_offset = extract_tid_offset(libc_elf)
+        self.assertGreater(tid_offset, 0)
+        self.assertLessEqual(tid_offset, 0x1000)
+        tunables = extract_tunables(ld_elf)
+        self.assertGreater(len(tunables), 10)
+        with tempfile.TemporaryDirectory() as temporary:
+            report = prepare_bundle(
+                libc_path,
+                Path(temporary) / 'glibc-x86-prepared',
+                [Path('/lib/x86_64-linux-gnu'), Path('/lib64')],
+                experimental=True,
+            )
+            self.assertEqual(report['architecture'], 'x86_64')
+            self.assertEqual(report['tid_offset'], tid_offset)
+            self.assertGreater(len(report['loader_tunables']), 10)
+            self.assertEqual(report['missing_required'], [])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -132,12 +132,13 @@ translate back to native entries. Unannotated exports retain their original ABI.
 - **ARM64 (Apple Silicon):** Supports standalone/multi-module libraries and the
   glibc platform profile targeting Ubuntu ARM64 glibc `2.39` and `2.41`–`2.43`
   (including `DT_RELR`, 120-byte tunables, and dynamic `tid_offset` extraction).
-- **x86-64 (Intel Mac):** Supports standalone and multi-module x86-64 ELF
-  libraries with Variant II TLS (`%fs:` rewriting and `__tls_get_addr`),
-  Linux x86-64 syscall lowering, x86-64 IFUNC resolution, and native ABI
-  bridges. Full x86-64 glibc bootstrapping is not yet implemented, upper
-  YMM/ZMM AVX vector registers are not saved across syscall/TLS trampolines,
-  and syscall/`%fs:` sites in basic blocks shorter than 5 bytes fail explicitly.
+- **x86-64 (Intel Mac):** Supports standalone, multi-module, and full glibc
+  (`2.39` and `2.41`–`2.43`) x86-64 ELF libraries with Variant II TLS (`%fs:`
+  rewriting and `__tls_get_addr`), short-block direct-branch redirection,
+  dynamic `xsave64`/`xrstor64` preservation of XMM/YMM/ZMM vector state when
+  `OSXSAVE` is active (falling back to SSE `movdqa` otherwise), Linux x86-64
+  syscall lowering, x86-64 IFUNC resolution, and native ABI bridges. Sites in
+  unredirectable `<5-byte` basic blocks fail explicitly.
 - **Linux ABI coverage:** Partial Linux ABI support; unsupported syscalls return
   `ENOSYS`, and some dynamic-loader operations remain trap stubs. Successful
   conversion does not guarantee that every exported function works.

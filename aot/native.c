@@ -40,7 +40,34 @@ unsigned char aot_import__rtld_global[0x10000];
 char **aot_import__dl_argv;
 int aot_import___libc_enable_secure;
 void *aot_import___libc_stack_end;
+#ifdef __x86_64__
+ptrdiff_t aot_import___rseq_offset = 0xf00;
+uint32_t aot_xsave_mask_lo;
+static void aot_init_xsave(void) {
+    uint32_t eax, ebx, ecx, edx;
+    __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1), "c"(0));
+    if (!(ecx & (1u << 27))) return; /* OSXSAVE not enabled */
+    uint32_t xcr0_lo, xcr0_hi;
+    __asm__ volatile("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0));
+    (void)xcr0_hi;
+    uint32_t want = xcr0_lo & 0xe6u; /* SSE, AVX/YMM, AVX-512 opmask/ZMM */
+    if (!want) return;
+    uint32_t max_bytes = 576;
+    for (uint32_t bit = 2; bit <= 7; bit++) {
+        if (!(want & (1u << bit))) continue;
+        __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0x0du), "c"(bit));
+        if (eax == 0 || ebx == 0 || eax > 2688 || ebx > 2688 - eax) {
+            if (bit >= 5) want &= ~0xe0u;
+            else want &= ~(1u << bit);
+            continue;
+        }
+        if (ebx + eax > max_bytes) max_bytes = ebx + eax;
+    }
+    if (want && max_bytes <= 2688) aot_xsave_mask_lo = want;
+}
+#else
 ptrdiff_t aot_import___rseq_offset = -0xf00;
+#endif
 unsigned int aot_import___rseq_size;
 unsigned int aot_import___rseq_flags;
 #ifdef __x86_64__
@@ -70,11 +97,17 @@ void *aot_thread_pointer(void) {
         }
         aot_thread_tid = (uint32_t)(tid & 0x3fffffff);
 #ifdef __x86_64__
-        /* Variant II x86-64 TCB: %fs:0 is the TP self-pointer, %fs:0x28 is the
-         * stack protector canary, and %fs:0x30 is the pointer guard. */
+        /* Variant II x86-64 TCB: %fs:0 is TP, %fs:0x10 is pthread_self(),
+         * %fs:0x28 is the stack canary, %fs:0x30 is the pointer guard,
+         * %fs:AOT_TID_OFFSET is tid, and %fs:0xf00+4 is rseq cpu_id (-1). */
         *(void **)tp = tp;
+        *(void **)(tp + 0x10) = tp;
         *(uintptr_t *)(tp + 0x28) = aot_import___stack_chk_guard;
         *(uintptr_t *)(tp + 0x30) = aot_import___pointer_chk_guard;
+#ifndef AOT_STANDALONE_RUNTIME
+        *(uint32_t *)(tp + AOT_TID_OFFSET) = aot_thread_tid;
+#endif
+        *(int32_t *)(tp + 0xf00 + 4) = -1;
 #else
         /* The pthread descriptor precedes TP; tid sits at TP - AOT_TID_OFFSET.
          * Recursive mutexes require a nonzero thread ID. Mark rseq cpu_id as
@@ -117,6 +150,7 @@ __attribute__((noreturn)) void aot_import__dl_fatal_printf(const char *fmt, ...)
 
 __attribute__((constructor)) static void aot_initialize(void) {
 #ifdef __x86_64__
+    aot_init_xsave();
     *(uintptr_t *)(aot_import__rtld_global_ro+24) = 4096;
 #else
     *(uintptr_t *)(aot_import__rtld_global_ro+24) = 16384;

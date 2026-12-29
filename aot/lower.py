@@ -145,12 +145,7 @@ PROVIDED_LOADER_IMPORTS = {
 
 
 def extract_tid_offset(elf):
-    """Derive TP - &pthread.tid directly from glibc's pthread_self and pthread_mutex_lock."""
-    from capstone import Cs, CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN
-    from capstone.arm64 import ARM64_OP_IMM, ARM64_OP_MEM
-    cs = Cs(CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN)
-    cs.detail = True
-
+    """Derive TP-relative &pthread.tid offset directly from glibc's pthread_self and pthread_mutex_lock."""
     def find_sym(name):
         return next((s for s in elf.symbols if s['name'] == name and s['shndx'] and not s['version_hidden']), None)
 
@@ -158,6 +153,35 @@ def extract_tid_offset(elf):
     lock_sym = find_sym('pthread_mutex_lock')
     if not self_sym or not lock_sym:
         raise ValueError('glibc bootstrap requires pthread_self and pthread_mutex_lock to derive tid offset')
+
+    if getattr(elf, 'machine', 183) == 62:
+        from capstone import Cs, CS_ARCH_X86, CS_MODE_64
+        from capstone.x86 import X86_OP_MEM, X86_OP_REG, X86_REG_FS
+        cs = Cs(CS_ARCH_X86, CS_MODE_64)
+        cs.detail = True
+        self_ok = any(
+            ins.mnemonic == 'mov' and len(ins.operands) == 2 and
+            ins.operands[1].type == X86_OP_MEM and ins.operands[1].mem.segment == X86_REG_FS and
+            ins.operands[1].mem.base == 0 and ins.operands[1].mem.index == 0 and ins.operands[1].mem.disp == 0x10
+            for ins in cs.disasm(elf.read(self_sym['value'], min(self_sym['size'] or 32, 32)), self_sym['value'])
+        )
+        tid_offset = None
+        for ins in cs.disasm(elf.read(lock_sym['value'], min(lock_sym['size'] or 128, 128)), lock_sym['value']):
+            if (ins.mnemonic == 'mov' and len(ins.operands) == 2 and
+                    ins.operands[0].type == X86_OP_REG and ins.operands[0].size == 4 and
+                    ins.operands[1].type == X86_OP_MEM and ins.operands[1].mem.segment == X86_REG_FS and
+                    ins.operands[1].mem.base == 0 and ins.operands[1].mem.index == 0 and
+                    0 < ins.operands[1].mem.disp <= 0x1000):
+                tid_offset = ins.operands[1].mem.disp
+                break
+        if not self_ok or tid_offset is None:
+            raise ValueError(f'unsupported x86-64 glibc pthread descriptor layout (self_ok={self_ok}, tid_offset={tid_offset})')
+        return tid_offset
+
+    from capstone import Cs, CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN
+    from capstone.arm64 import ARM64_OP_IMM, ARM64_OP_MEM
+    cs = Cs(CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN)
+    cs.detail = True
     desc_size = None
     tp_reg = None
     for ins in cs.disasm(elf.read(self_sym['value'], min(self_sym['size'] or 64, 64)), self_sym['value']):
