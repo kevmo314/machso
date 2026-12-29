@@ -302,10 +302,41 @@ long sw_fn(int x, long b) {
                 exec_ranges = [(a, a + len(d)) for a, d in secs]
                 jtargets = set()
                 for a, d in secs:
-                    jtargets.update(_recover_jump_table_targets(elf, list(cs.disasm(d, a)), exec_ranges))
+                    insns = list(cs.disasm(d, a))
+                    jtargets.update(_recover_jump_table_targets(elf, insns, exec_ranges, {i.address for i in insns}))
                 for w in windows:
                     for t in jtargets:
                         self.assertFalse(w['address'] < t < w['end'])
+
+    def test_x86_64_adjacent_jump_tables_and_large_table_scan_cleanly(self):
+        # Two adjacent PIC jump tables plus a %fs: stack-protected function must scan without bogus mid-instruction errors.
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            so = self.compile(root, 'adj_tables', '''
+int sw1(int x) {
+    volatile char buf[16];
+    buf[0] = (char)x;
+    switch (x) {
+        case 0: return buf[0] + 1; case 1: return buf[0] + 3; case 2: return buf[0] + 5;
+        case 3: return buf[0] + 7; case 4: return buf[0] + 11; case 5: return buf[0] + 13;
+        default: return -1;
+    }
+}
+int sw2(int x) {
+    volatile char buf[16];
+    buf[0] = (char)x;
+    switch (x) {
+        case 0: return buf[0] + 2; case 1: return buf[0] + 4; case 2: return buf[0] + 6;
+        case 3: return buf[0] + 8; case 4: return buf[0] + 10; case 5: return buf[0] + 12;
+        default: return -2;
+    }
+}
+void __stack_chk_fail(void) { __builtin_trap(); }
+''', ['-fstack-protector-strong'])
+            elf = ELF.from_file(so, allow_tls=True, machines=(62,))
+            windows, _, fs_sites = scan_x86_64(elf)
+            self.assertGreaterEqual(len(fs_sites), 2)
+            self.assertGreaterEqual(len(windows), 2)
 
     def test_x86_64_syscall_free_tls_get_addr_and_mixed_provider_have_no_dangling_symbols(self):
         with tempfile.TemporaryDirectory() as temporary:

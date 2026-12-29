@@ -199,36 +199,59 @@ def _known_entries(elf):
     return entries
 
 
-def _recover_jump_table_targets(elf, insns, exec_ranges):
+def _recover_jump_table_targets(elf, insns, exec_ranges, insn_starts):
     """Recover PIC jump-table destinations (lea base,[rip+table]; ...; jmp reg) in executable sections."""
     if elf is None:
         return set()
     ro_ranges = [(p[3], p[3] + p[5]) for p in getattr(elf, 'loads', ()) if (p[1] & 4) and not (p[1] & 2)]
-    recovered = set()
+    tables = []  # (table_addr, bound_or_None)
     for idx, ins in enumerate(insns):
         if _base_mnemonic(ins.mnemonic) != 'jmp' or not ins.id:
             continue
         if ins.operands and ins.operands[0].type == X86_OP_IMM:
             continue
-        # Look back within the same short dispatch sequence for a RIP-relative lea into rodata.
-        for back in range(max(0, idx - 12), idx):
+        # Look back within the dispatch sequence for a RIP-relative lea into rodata
+        # and an optional bounds check (cmp reg, imm; ja/jae).
+        bound = None
+        for back in range(max(0, idx - 16), idx):
             prev = insns[back]
-            if prev.mnemonic != 'lea':
-                continue
-            table = _rip_target(prev)
-            if table is None or not any(lo <= table < hi for lo, hi in ro_ranges):
-                continue
-            # Scan consecutive signed 32-bit PC/table-relative offsets pointing into executable code.
-            for entry_idx in range(1024):
-                addr = table + entry_idx * 4
-                if not any(lo <= addr and addr + 4 <= hi for lo, hi in ro_ranges):
-                    break
-                rel = struct.unpack('<i', elf.read(addr, 4))[0]
-                dest = (table + rel) & 0xffffffffffffffff
-                if any(lo <= dest < hi for lo, hi in exec_ranges):
-                    recovered.add(dest)
-                else:
-                    break
+            if (prev.mnemonic == 'cmp' and prev.id and len(prev.operands) == 2 and
+                    prev.operands[1].type == X86_OP_IMM and prev.operands[1].imm >= 0):
+                if back + 1 < idx:
+                    nxt = _base_mnemonic(insns[back + 1].mnemonic)
+                    if nxt in ('ja', 'jnbe'):
+                        bound = prev.operands[1].imm + 1
+                    elif nxt in ('jae', 'jnb', 'jnc'):
+                        bound = prev.operands[1].imm
+            if prev.mnemonic == 'lea':
+                table = _rip_target(prev)
+                if table is not None and any(lo <= table < hi for lo, hi in ro_ranges):
+                    tables.append((table, bound))
+    if not tables:
+        return set()
+    table_starts = sorted({t for t, _ in tables})
+    recovered = set()
+    for table, bound in tables:
+        next_pos = bisect.bisect_right(table_starts, table)
+        stop_addr = table_starts[next_pos] if next_pos < len(table_starts) else None
+        lo_hi = next(((lo, hi) for lo, hi in ro_ranges if lo <= table < hi), None)
+        if lo_hi is None:
+            continue
+        _, ro_hi = lo_hi
+        limit = min(ro_hi, stop_addr) if stop_addr is not None else ro_hi
+        entry_idx = 0
+        addr = table
+        while addr + 4 <= limit:
+            if bound is not None and entry_idx >= bound:
+                break
+            rel = struct.unpack('<i', elf.read(addr, 4))[0]
+            dest = (table + rel) & 0xffffffffffffffff
+            if dest in insn_starts and any(lo <= dest < hi for lo, hi in exec_ranges):
+                recovered.add(dest)
+            else:
+                break
+            addr += 4
+            entry_idx += 1
     return recovered
 
 
@@ -241,21 +264,26 @@ def scan_x86_64(elf):
     exec_ranges = [(addr, addr + len(data)) for addr, data in sections]
 
     decoded_sections = []
-    targets = _known_entries(elf)
+    exact_targets = _known_entries(elf)
+    insn_starts = set()
     for address, data in sections:
         insns = list(cs.disasm(data, address))
         decoded_sections.append((address, data, insns))
         for ins in insns:
+            insn_starts.add(ins.address)
             base = _base_mnemonic(ins.mnemonic)
             if base.startswith(('j', 'call', 'loop', 'xbegin')) and ins.id and ins.operands and ins.operands[0].type == X86_OP_IMM:
-                targets.add(ins.operands[0].imm)
+                exact_targets.add(ins.operands[0].imm)
             elif ins.mnemonic == 'lea' and ins.id:
                 lea_target = _rip_target(ins)
                 if lea_target is not None and any(lo <= lea_target < hi for lo, hi in exec_ranges):
-                    targets.add(lea_target)
-        targets.update(_recover_jump_table_targets(elf, insns, exec_ranges))
+                    exact_targets.add(lea_target)
+    jump_table_targets = set()
+    for _, _, insns in decoded_sections:
+        jump_table_targets.update(_recover_jump_table_targets(elf, insns, exec_ranges, insn_starts))
 
-    sorted_targets = sorted(targets)
+    targets = exact_targets | jump_table_targets
+    sorted_exact_targets = sorted(exact_targets)
     windows = []
     syscalls = []
     fs_sites = []
@@ -393,12 +421,12 @@ def scan_x86_64(elf):
             for lo, hi in spans:
                 start_addr = annotated[lo][0].address
                 end_addr = annotated[hi][0].address + annotated[hi][0].size
-                # Reject if any known branch/code target lands strictly inside the patched bytes
-                # (including mid-instruction targets like `je +1; lock; cmpxchg`).
-                t_idx = bisect.bisect_right(sorted_targets, start_addr)
-                if t_idx < len(sorted_targets) and sorted_targets[t_idx] < end_addr:
+                # Reject if any exact branch/code target lands strictly inside the patched bytes
+                # (including mid-instruction targets like `je +1; lock; xadd`).
+                t_idx = bisect.bisect_right(sorted_exact_targets, start_addr)
+                if t_idx < len(sorted_exact_targets) and sorted_exact_targets[t_idx] < end_addr:
                     raise ValueError(
-                        f'branch target {sorted_targets[t_idx]:#x} falls inside x86-64 patch window '
+                        f'branch target {sorted_exact_targets[t_idx]:#x} falls inside x86-64 patch window '
                         f'{start_addr:#x}..{end_addr:#x}'
                     )
                 items = [annotated[i][2] for i in range(lo, hi + 1)]
