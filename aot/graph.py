@@ -165,15 +165,14 @@ class Graph:
             candidate = directory/name
             if not candidate.is_file():
                 continue
-            elf = ELF.from_file(candidate, allow_tls=True, machines=(183, 62))
-            if elf.machine == node.elf.machine:
+            machine = ELF.peek_machine(candidate)
+            if machine == node.elf.machine:
                 return candidate.resolve()
             mismatches.append(str(candidate))
         suffix = f'; wrong ISA candidates: {mismatches}' if mismatches else ''
         if self.dependency_provider:
             candidate = self.dependency_provider.find(name, node.elf.machine)
-            elf = ELF.from_file(candidate, allow_tls=True, machines=(183, 62))
-            if elf.machine != node.elf.machine:
+            if ELF.peek_machine(candidate) != node.elf.machine:
                 raise ValueError(f'{name}: dependency provider returned the wrong ISA')
             return candidate.resolve()
         raise ValueError(f'{node.name}: missing {name}; supply --library-path{suffix}')
