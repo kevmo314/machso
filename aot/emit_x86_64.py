@@ -204,34 +204,24 @@ def _recover_jump_table_targets(elf, insns, exec_ranges, insn_starts):
     if elf is None:
         return set()
     ro_ranges = [(p[3], p[3] + p[5]) for p in getattr(elf, 'loads', ()) if (p[1] & 4) and not (p[1] & 2)]
-    tables = []  # (table_addr, bound_or_None)
+    tables = set()
     for idx, ins in enumerate(insns):
         if _base_mnemonic(ins.mnemonic) != 'jmp' or not ins.id:
             continue
         if ins.operands and ins.operands[0].type == X86_OP_IMM:
             continue
-        # Look back within the dispatch sequence for a RIP-relative lea into rodata
-        # and an optional bounds check (cmp reg, imm; ja/jae).
-        bound = None
         for back in range(max(0, idx - 16), idx):
             prev = insns[back]
-            if (prev.mnemonic == 'cmp' and prev.id and len(prev.operands) == 2 and
-                    prev.operands[1].type == X86_OP_IMM and prev.operands[1].imm >= 0):
-                if back + 1 < idx:
-                    nxt = _base_mnemonic(insns[back + 1].mnemonic)
-                    if nxt in ('ja', 'jnbe'):
-                        bound = prev.operands[1].imm + 1
-                    elif nxt in ('jae', 'jnb', 'jnc'):
-                        bound = prev.operands[1].imm
-            if prev.mnemonic == 'lea':
-                table = _rip_target(prev)
-                if table is not None and any(lo <= table < hi for lo, hi in ro_ranges):
-                    tables.append((table, bound))
+            if prev.mnemonic != 'lea':
+                continue
+            table = _rip_target(prev)
+            if table is not None and any(lo <= table < hi for lo, hi in ro_ranges):
+                tables.add(table)
     if not tables:
         return set()
-    table_starts = sorted({t for t, _ in tables})
+    table_starts = sorted(tables)
     recovered = set()
-    for table, bound in tables:
+    for table in table_starts:
         next_pos = bisect.bisect_right(table_starts, table)
         stop_addr = table_starts[next_pos] if next_pos < len(table_starts) else None
         lo_hi = next(((lo, hi) for lo, hi in ro_ranges if lo <= table < hi), None)
@@ -239,11 +229,8 @@ def _recover_jump_table_targets(elf, insns, exec_ranges, insn_starts):
             continue
         _, ro_hi = lo_hi
         limit = min(ro_hi, stop_addr) if stop_addr is not None else ro_hi
-        entry_idx = 0
         addr = table
         while addr + 4 <= limit:
-            if bound is not None and entry_idx >= bound:
-                break
             rel = struct.unpack('<i', elf.read(addr, 4))[0]
             dest = (table + rel) & 0xffffffffffffffff
             if dest in insn_starts and any(lo <= dest < hi for lo, hi in exec_ranges):
@@ -251,7 +238,6 @@ def _recover_jump_table_targets(elf, insns, exec_ranges, insn_starts):
             else:
                 break
             addr += 4
-            entry_idx += 1
     return recovered
 
 

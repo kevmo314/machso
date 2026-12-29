@@ -338,6 +338,47 @@ void __stack_chk_fail(void) { __builtin_trap(); }
             self.assertGreaterEqual(len(fs_sites), 2)
             self.assertGreaterEqual(len(windows), 2)
 
+        # Synthetic 1,025-entry jump table with an unrelated cmp/ja before lea:
+        # all 1,025 entries must be recovered (no 1024 cap and no false cmp/ja truncation).
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        # 0x1000: cmp esi, 1 (83 fe 01); ja 0x101c (77 17); lea rdx, [rip + 0xff1] -> 0x2000 (48 8d 15 f1 0f 00 00);
+        #         jmp rax (ff e0);
+        # 0x100e: mov eax, 39 (b8 27 00 00 00);
+        # 0x1013: syscall (0f 05); ret (c3);
+        # 0x101c: ret (c3)
+        code = bytes.fromhex(
+            '83fe01'                # 0x1000: cmp esi, 1
+            '7717'                  # 0x1003: ja 0x101c
+            '488d15f10f0000'        # 0x1005: lea rdx, [rip + 0xff1] -> 0x100c + 0xff4? wait: 0x100c + 0xff4 = 0x2000
+            'ffe0'                  # 0x100c: jmp rax
+            'b827000000'            # 0x100e: mov eax, 39
+            '0f05'                  # 0x1013: syscall (entry 1024!)
+            'c3'                    # 0x1015: ret
+            '909090909090'          # 0x1016..0x101b: nop pad
+            'c3'                    # 0x101c: ret
+        )
+        # Fix lea disp: next_pc = 0x100c, target = 0x2000 -> disp = 0xff4
+        code = code[:8] + struct.pack('<i', 0xff4) + code[12:]
+        rodata = struct.pack('<' + 'i' * 1025, *([-0xfe4] * 1024 + [-0xfed]))  # 1024 -> 0x101c, entry 1024 -> 0x1013
+        mem = {0x1000: code, 0x2000: rodata}
+        def fake_read(addr, size):
+            for base, blob in mem.items():
+                if base <= addr and addr + size <= base + len(blob):
+                    return blob[addr - base:addr - base + size]
+            raise ValueError(hex(addr))
+        elf = SimpleNamespace(
+            symbols=[], relocs=[], tag=lambda t: 0,
+            loads=[(1, 5, 0, 0x1000, 0, len(code), len(code), 0x1000),
+                   (1, 4, 0, 0x2000, 0, len(rodata), len(rodata), 0x1000)],
+            read=fake_read,
+        )
+        # Entry 1024 points to 0x1013 (2-byte syscall + ret), so it MUST split the block and reject
+        # with 5-byte window error rather than silently swallowing 0x1013 into [0x100e..0x1015).
+        with patch('aot.emit_x86_64.executable_sections', return_value=[(0x1000, code)]):
+            with self.assertRaisesRegex(ValueError, '5-byte patch window'):
+                scan_x86_64(elf)
+
     def test_x86_64_syscall_free_tls_get_addr_and_mixed_provider_have_no_dangling_symbols(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
