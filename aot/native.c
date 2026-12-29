@@ -338,8 +338,8 @@ static void aot_dir_invalidate(int fd) {
  * -ENOMEM before duplicating the descriptor. */
 static long aot_dup_common(int kind, int oldfd, int arg) {
     struct stat st;
-    int is_dir = (fstat(oldfd, &st) == 0 && S_ISDIR(st.st_mode));
-    if (!is_dir) {
+    if (fstat(oldfd, &st) == -1) return -aot_linux_errno(errno);
+    if (!S_ISDIR(st.st_mode)) {
         int nfd;
         if (kind == 0) nfd = dup(oldfd);
         else if (kind == 1) nfd = dup2(oldfd, arg);
