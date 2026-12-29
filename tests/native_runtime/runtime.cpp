@@ -63,7 +63,7 @@ extern "C" int check_x18() {
       "fmov d17, x18\n str d17, [%[out], #40]\n"
       "mov v18.d[1], x18\n mov x9, v18.d[1]\n str x9, [%[out], #48]\n"
       "dup v19.2d, x18\n mov x9, v19.d[1]\n str x9, [%[out], #56]\n"
-      "mov x9, #5\n adds x18, x9, #3\n str x18, [%[out], #64]\n"
+      "mov x9, #5\n adds w18, w9, #3\n str x18, [%[out], #64]\n"
       "mov x10, sp\n mov x18, #0x2010\n sub sp, sp, #0x2, lsl #12\n sub sp, sp, #16\n"
       "mov x16, #16\n mov x17, #17\n"
       "add sp, sp, x18\n"

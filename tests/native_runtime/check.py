@@ -15,7 +15,9 @@ def check(library, name):
     for i in range(200):
         os.environ[f'AOT_GROW_{i}'] = 'x'
     freed = [ctypes.create_string_buffer(b'\xff'*size) for size in range(64, 8192, 8)]
-    return freed and library.check_environment(b'AOT_GROW_199', b'x') and ctypes.CDLL(None).getenv(b'AOT_SET')
+    getenv = ctypes.CDLL(None).getenv
+    getenv.restype = ctypes.c_char_p
+    return freed and library.check_environment(b'AOT_GROW_199', b'x') and getenv(b'AOT_SET') == b'1'
 
 
 if len(sys.argv) == 3:
