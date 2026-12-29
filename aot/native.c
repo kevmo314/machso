@@ -300,6 +300,16 @@ static void aot_dir_unbind_locked(int fd) {
     __atomic_store_n(&aot_dir_count, aot_dir_count - 1, __ATOMIC_RELEASE);
     aot_dir_release_cursor(c);
 }
+static int aot_dir_reserve_locked(size_t extra) {
+    if (aot_dir_count + extra <= aot_dir_cap) return 0;
+    size_t next_cap = aot_dir_cap ? aot_dir_cap * 2 : 16;
+    while (next_cap < aot_dir_count + extra) next_cap *= 2;
+    struct aot_dir_binding *grown = realloc(aot_dir_bindings, next_cap * sizeof(*grown));
+    if (!grown) return -12;
+    aot_dir_bindings = grown;
+    aot_dir_cap = next_cap;
+    return 0;
+}
 static int aot_dir_bind_locked(int fd, struct aot_dir_cursor *c) {
     int idx = aot_dir_find_idx_locked(fd);
     if (idx >= 0) {
@@ -310,13 +320,7 @@ static int aot_dir_bind_locked(int fd, struct aot_dir_cursor *c) {
         aot_dir_release_cursor(old);
         return 0;
     }
-    if (aot_dir_count == aot_dir_cap) {
-        size_t next_cap = aot_dir_cap ? aot_dir_cap * 2 : 16;
-        struct aot_dir_binding *grown = realloc(aot_dir_bindings, next_cap * sizeof(*grown));
-        if (!grown) return -12;
-        aot_dir_bindings = grown;
-        aot_dir_cap = next_cap;
-    }
+    if (aot_dir_reserve_locked(1) != 0) return -12;
     c->refcount++;
     aot_dir_bindings[aot_dir_count].fd = fd;
     aot_dir_bindings[aot_dir_count].cursor = c;
@@ -329,56 +333,88 @@ static void aot_dir_invalidate(int fd) {
     aot_dir_unbind_locked(fd);
     pthread_mutex_unlock(&aot_dir_lock);
 }
-static void aot_dir_share(int oldfd, int newfd) {
-    if (oldfd == newfd) return;
+/* Perform dup (kind=0), dup2 (kind=1), F_DUPFD (kind=2), or F_DUPFD_CLOEXEC (kind=3)
+ * while pre-reserving directory cursor/binding state so allocation failures propagate
+ * -ENOMEM before duplicating the descriptor. */
+static long aot_dup_common(int kind, int oldfd, int arg) {
     struct stat st;
-    int is_dir = (fstat(newfd, &st) == 0 && S_ISDIR(st.st_mode));
-    if (!is_dir && !__atomic_load_n(&aot_dir_count, __ATOMIC_ACQUIRE)) return;
+    int is_dir = (fstat(oldfd, &st) == 0 && S_ISDIR(st.st_mode));
+    if (!is_dir) {
+        int nfd;
+        if (kind == 0) nfd = dup(oldfd);
+        else if (kind == 1) nfd = dup2(oldfd, arg);
+        else if (kind == 2) nfd = fcntl(oldfd, F_DUPFD, arg);
+        else nfd = fcntl(oldfd, F_DUPFD_CLOEXEC, arg);
+        if (nfd == -1) return -aot_linux_errno(errno);
+        if (nfd != oldfd) aot_dir_invalidate(nfd);
+        return nfd;
+    }
     pthread_mutex_lock(&aot_dir_lock);
-    aot_dir_unbind_locked(newfd);
+    if (aot_dir_reserve_locked(2) != 0) {
+        pthread_mutex_unlock(&aot_dir_lock);
+        return -12;
+    }
+    struct aot_dir_cursor *c = NULL;
+    struct aot_dir_cursor *fresh = NULL;
     int idx = aot_dir_find_idx_locked(oldfd);
     if (idx >= 0) {
-        struct aot_dir_cursor *c = aot_dir_bindings[idx].cursor;
-        if (is_dir && c->dev == st.st_dev && c->ino == st.st_ino) {
-            (void)aot_dir_bind_locked(newfd, c);
-        } else {
-            aot_dir_unbind_locked(oldfd);
-            idx = -1;
-        }
+        struct aot_dir_cursor *cand = aot_dir_bindings[idx].cursor;
+        if (cand->dev == st.st_dev && cand->ino == st.st_ino) c = cand;
+        else aot_dir_unbind_locked(oldfd);
     }
-    if (idx < 0 && is_dir) {
-        struct aot_dir_cursor *c = calloc(1, sizeof(*c));
-        if (c) {
-            c->dev = st.st_dev;
-            c->ino = st.st_ino;
-            if (aot_dir_bind_locked(oldfd, c) == 0) {
-                (void)aot_dir_bind_locked(newfd, c);
-            } else {
-                free(c);
-            }
+    if (!c) {
+        fresh = calloc(1, sizeof(*fresh));
+        if (!fresh) {
+            pthread_mutex_unlock(&aot_dir_lock);
+            return -12;
         }
+        fresh->dev = st.st_dev;
+        fresh->ino = st.st_ino;
     }
+    int nfd;
+    if (kind == 0) nfd = dup(oldfd);
+    else if (kind == 1) nfd = dup2(oldfd, arg);
+    else if (kind == 2) nfd = fcntl(oldfd, F_DUPFD, arg);
+    else nfd = fcntl(oldfd, F_DUPFD_CLOEXEC, arg);
+    if (nfd == -1) {
+        int err = errno;
+        free(fresh);
+        pthread_mutex_unlock(&aot_dir_lock);
+        return -aot_linux_errno(err);
+    }
+    if (nfd != oldfd) {
+        aot_dir_unbind_locked(nfd);
+        if (!c) {
+            c = fresh;
+            fresh = NULL;
+            (void)aot_dir_bind_locked(oldfd, c);
+        }
+        (void)aot_dir_bind_locked(nfd, c);
+    }
+    free(fresh);
     pthread_mutex_unlock(&aot_dir_lock);
+    return nfd;
 }
 #else
 static void aot_dir_invalidate(int fd) { (void)fd; }
-static void aot_dir_share(int oldfd, int newfd) { (void)oldfd; (void)newfd; }
+static long aot_dup_common(int kind, int oldfd, int arg) {
+    int nfd;
+    if (kind == 0) nfd = dup(oldfd);
+    else if (kind == 1) nfd = dup2(oldfd, arg);
+    else if (kind == 2) nfd = fcntl(oldfd, F_DUPFD, arg);
+    else nfd = fcntl(oldfd, F_DUPFD_CLOEXEC, arg);
+    return nfd == -1 ? -aot_linux_errno(errno) : nfd;
+}
 #endif
 static long aot_close(long fd) {
     aot_dir_invalidate((int)fd);
     return aot_result(close((int)fd));
 }
 static long aot_dup(long oldfd) {
-    int fd = dup((int)oldfd);
-    if (fd == -1) return -aot_linux_errno(errno);
-    aot_dir_share((int)oldfd, fd);
-    return fd;
+    return aot_dup_common(0, (int)oldfd, 0);
 }
 static long aot_dup2(long oldfd, long newfd) {
-    int fd = dup2((int)oldfd, (int)newfd);
-    if (fd == -1) return -aot_linux_errno(errno);
-    aot_dir_share((int)oldfd, fd);
-    return fd;
+    return aot_dup_common(1, (int)oldfd, (int)newfd);
 }
 static long aot_dup3(long oldfd, long newfd, long flags) {
     if (oldfd == newfd || (flags & ~02000000L)) return -22;
@@ -459,12 +495,7 @@ static long aot_lseek(long fd, long offset, long whence) {
 }
 static long aot_fcntl(long fd, long cmd, long arg) {
     switch (cmd) {
-        case 0: {
-            int nfd = fcntl((int)fd, F_DUPFD, (int)arg);
-            if (nfd == -1) return -aot_linux_errno(errno);
-            aot_dir_share((int)fd, nfd);
-            return nfd;
-        }
+        case 0: return aot_dup_common(2, (int)fd, (int)arg);
         case 1: return aot_result(fcntl((int)fd, F_GETFD));
         case 2: return aot_result(fcntl((int)fd, F_SETFD, (int)arg));
         case 3: {
@@ -483,12 +514,7 @@ static long aot_fcntl(long fd, long cmd, long arg) {
             if (arg & 04000) next |= O_NONBLOCK;
             return aot_result(fcntl((int)fd, F_SETFL, next));
         }
-        case 1030: {
-            int nfd = fcntl((int)fd, F_DUPFD_CLOEXEC, (int)arg);
-            if (nfd == -1) return -aot_linux_errno(errno);
-            aot_dir_share((int)fd, nfd);
-            return nfd;
-        }
+        case 1030: return aot_dup_common(3, (int)fd, (int)arg);
         default: return -22;
     }
 }
