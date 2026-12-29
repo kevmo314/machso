@@ -114,7 +114,10 @@ class TestCliAndPackaging(unittest.TestCase):
             self.assertEqual(report['missing_required'], [])
 
     def test_release_workflow_prerelease_pattern(self):
-        workflow = (ROOT / '.github/workflows/release.yml').read_text()
+        workflow_path = ROOT / '.github/workflows/release.yml'
+        if not workflow_path.is_file() and not (ROOT / '.git').exists():
+            self.skipTest('release workflow not present in unpacked sdist')
+        workflow = workflow_path.read_text()
         match = re.search(r"stable_re = r'([^']+)'", workflow)
         self.assertIsNotNone(match, 'expected stable_re in release.yml')
         pattern = re.compile(match.group(1))
