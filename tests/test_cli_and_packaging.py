@@ -42,6 +42,21 @@ class TestCliAndPackaging(unittest.TestCase):
         for name in ('native.c', 'native_dl.c', 'native_futex.c', 'native_tls_dtors.c'):
             self.assertTrue((ROOT / 'aot' / name).is_file(), f'missing aot/{name}')
 
+    def test_apache_license_file_and_metadata(self):
+        license_path = ROOT / 'LICENSE'
+        self.assertTrue(license_path.is_file(), 'missing LICENSE file')
+        license_text = license_path.read_text()
+        self.assertIn('Apache License', license_text)
+        self.assertIn('Version 2.0, January 2004', license_text)
+        pyproject_text = (ROOT / 'pyproject.toml').read_text()
+        if tomllib is not None:
+            data = tomllib.loads(pyproject_text)
+            self.assertEqual(data['project']['license'], 'Apache-2.0')
+            self.assertEqual(data['project']['license-files'], ['LICENSE'])
+            self.assertIn('/LICENSE', data['tool']['hatch']['build']['targets']['sdist']['include'])
+        else:
+            self.assertIn('license = "Apache-2.0"', pyproject_text)
+
     def test_cli_version_and_help(self):
         for flag in ('--version', '-V'):
             out = io.StringIO()

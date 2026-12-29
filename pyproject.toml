@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling>=1.24,<2"]
+requires = ["hatchling>=1.27,<2"]
 build-backend = "hatchling.build"
 
 [project]
@@ -7,6 +7,8 @@ name = "machso"
 version = "1.0.0"
 description = "Compile existing Linux ELF libraries into native macOS dylibs"
 readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
 dependencies = [
     "capstone==5.0.7",
@@ -46,5 +48,6 @@ include = [
     "/inspect_native.py",
     "/inspect_headers.py",
     "/README.md",
+    "/LICENSE",
     "/pyproject.toml",
 ]
