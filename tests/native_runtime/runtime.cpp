@@ -41,7 +41,8 @@ extern "C" int check_images() {
 }
 extern "C" int check_environment(const char *name, const char *value) {
   const char *found = getenv(name);
-  return found && !strcmp(found, value) && !setenv("AOT_SET", "1", 1) && !strcmp(getenv("AOT_SET"), "1");
+  return found && !strcmp(found, value) && !setenv("AOT_SET", "1", 1) && !strcmp(getenv("AOT_SET"), "1") &&
+         !setenv("AOT_REMOVED", "1", 1) && !putenv(const_cast<char *>("AOT_REMOVED")) && !getenv("AOT_REMOVED");
 }
 
 // macOS reserves x18, so the converter rewrites every instruction that uses it.
